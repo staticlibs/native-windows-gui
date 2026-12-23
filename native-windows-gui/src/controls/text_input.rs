@@ -7,7 +7,7 @@ use winapi::um::{
     wingdi::DeleteObject,
 };
 use crate::win32::window_helper as wh; 
-use crate::win32::base_helper::{check_hwnd, to_utf16};
+use crate::win32::base_helper::{check_hwnd, from_utf16, to_utf16};
 use crate::{Font, NwgError, HTextAlign, RawEventHandler};
 use super::{ControlBase, ControlHandle};
 use std::cell::RefCell;
@@ -308,22 +308,15 @@ impl TextInput {
     }
 
     /// Return the placeholder text displayed in the TextInput
-    /// when it is empty and does not have focus. The string returned will be
-    /// as long as the user specified, however it might be longer or shorter than
-    /// the actual placeholder text.
+    /// when it is empty and does not have focus. The returned string has at most `text_length` characters.
     pub fn placeholder_text<'a>(&self, text_length: usize) -> String { 
-        use std::ffi::OsString;
-        use std::os::windows::ffi::OsStringExt;
         use winapi::shared::ntdef::WCHAR;
         use winapi::um::commctrl::EM_GETCUEBANNER;
 
         let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
-        let mut placeholder_text: Vec<WCHAR> = Vec::with_capacity(text_length);
-        unsafe {
-            placeholder_text.set_len(text_length);
-            wh::send_message(handle, EM_GETCUEBANNER, placeholder_text.as_mut_ptr() as WPARAM, placeholder_text.len() as LPARAM);
-            OsString::from_wide(&placeholder_text).into_string().unwrap_or("".to_string())
-        }
+        let mut placeholder_text: Vec<WCHAR> = vec![0; text_length + 1]; // +1 for the terminating null character
+        wh::send_message(handle, EM_GETCUEBANNER, placeholder_text.as_mut_ptr() as WPARAM, placeholder_text.len() as LPARAM);
+        from_utf16(&placeholder_text)
     }
 
     /// Set the placeholder text displayed in the TextInput

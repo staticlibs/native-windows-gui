@@ -165,11 +165,8 @@ impl<D: Display+Default> ComboBox<D> {
         else {
             let index = index as usize;
             let length = (wh::send_message(handle, CB_GETLBTEXTLEN, index, 0) as usize) + 1; // +1 for the null character
-            let mut buffer: Vec<WCHAR> = Vec::with_capacity(length);
-            unsafe { 
-                buffer.set_len(length); 
-                wh::send_message(handle, CB_GETLBTEXT, index, buffer.as_ptr() as LPARAM);
-            }
+            let mut buffer: Vec<WCHAR> = vec![0; length];
+            wh::send_message(handle, CB_GETLBTEXT, index, buffer.as_mut_ptr() as LPARAM);
 
             Some(from_utf16(&buffer))
         }

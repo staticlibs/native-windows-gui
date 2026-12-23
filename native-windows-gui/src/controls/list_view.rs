@@ -471,13 +471,12 @@ impl ListView {
 
         let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
 
-        let mut text_buffer: Vec<u16> = Vec::with_capacity(text_buffer_size as _);
-        unsafe { text_buffer.set_len(text_buffer_size as _); }
+        let mut text_buffer: Vec<u16> = vec![0; text_buffer_size.max(0) as usize];
 
         let mut col: LVCOLUMNW = unsafe { mem::zeroed() };
         col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
         col.pszText = text_buffer.as_mut_ptr();
-        col.cchTextMax = text_buffer_size;
+        col.cchTextMax = text_buffer.len() as _;
 
         match wh::send_message(handle, LVM_GETCOLUMNW, index as _, &mut col as *mut LVCOLUMNW as _) == 0 {
             true => None,
@@ -740,8 +739,7 @@ impl ListView {
         item.mask = LVIF_IMAGE | LVIF_TEXT | LVIF_STATE;
         item.stateMask = LVIS_SELECTED;
 
-        let mut text_buffer: Vec<u16> = Vec::with_capacity(text_buffer_size);
-        unsafe { text_buffer.set_len(text_buffer_size); }
+        let mut text_buffer: Vec<u16> = vec![0; text_buffer_size];
         item.pszText = text_buffer.as_mut_ptr();
         item.cchTextMax = text_buffer_size as _;
 

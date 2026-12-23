@@ -2,7 +2,7 @@ use std::ptr;
 use winapi::shared::windef::HWND;
 use winapi::shared::minwindef::DWORD;
 use crate::ControlHandle;
-use std::ffi::OsString;
+#[cfg(any(feature = "file-dialog", feature = "winnls"))] use std::ffi::OsString;
 
 pub const CUSTOM_ID_BEGIN: u32 = 10000;
 
@@ -31,21 +31,19 @@ pub fn to_utf16<'a>(s: &'a str) -> Vec<u16> {
 }
 
 /**
-    Decode a raw utf16 string. Should be null terminated.
+    Decode a raw utf16 string. The text ends at the first null character, or at the end of the slice.
+
+    Windows does not check its strings. Characters that are not valid utf16 are replaced by U+FFFD.
 */
 pub fn from_utf16(s: &[u16]) -> String {
-    use std::os::windows::ffi::OsStringExt;
-
     let null_index = s.iter().position(|&i| i==0).unwrap_or(s.len());
-    let os_string = OsString::from_wide(&s[0..null_index]);
-
-    os_string.into_string().unwrap_or("Decoding error".to_string())
+    String::from_utf16_lossy(&s[..null_index])
 }
 
 /**
     Read a string from a wide char pointer. Undefined behaviour if [ptr] is not null terminated.
 */
-#[cfg(feature = "winnls")]
+#[cfg(any(feature = "tree-view", feature = "winnls"))]
 pub unsafe fn from_wide_ptr(ptr: *mut u16, length: Option<usize>) -> String {
     use std::slice::from_raw_parts;
 
@@ -96,19 +94,11 @@ pub unsafe fn get_system_error() -> (DWORD, String) {
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::winbase::{FormatMessageW, FORMAT_MESSAGE_FROM_SYSTEM};
     use winapi::um::winnt::{MAKELANGID, LANG_NEUTRAL, SUBLANG_DEFAULT};
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
 
     let code = GetLastError();
     let lang = MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT) as DWORD;
-    let mut buf: Vec<u16> = Vec::with_capacity(1024);
-    buf.set_len(1024);
+    let mut buf: Vec<u16> = vec![0; 1024];
     FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, ptr::null(), code, lang, buf.as_mut_ptr(), 1024, ptr::null_mut());
 
-    let end = buf.iter().position(|&i| i==0).unwrap_or(1024);
-    let error_message = OsString::from_wide(&buf[..end])
-        .into_string()
-        .unwrap_or("Error while decoding system error message".to_string());
-
-    (code, error_message)
+    (code, from_utf16(&buf))
 }

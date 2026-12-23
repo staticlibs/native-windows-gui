@@ -90,9 +90,7 @@ impl StatusBar {
         let result = wh::send_message(handle, SB_GETTEXTLENGTHW, index as WPARAM, 0);
         let text_length = (LOWORD(result as u32) as usize) + 1; // +1 for the terminating null character
 
-        let mut buffer: Vec<u16> = Vec::with_capacity(text_length);
-        unsafe { buffer.set_len(text_length); }
-        
+        let mut buffer: Vec<u16> = vec![0; text_length];
         wh::send_message(handle, SB_GETTEXTW, index as WPARAM, buffer.as_mut_ptr() as LPARAM);
 
         from_utf16(&buffer)

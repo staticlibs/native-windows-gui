@@ -152,9 +152,9 @@ impl Tooltip {
         };
 
         let buffer_size = buffer_size.unwrap_or(200);
-        let mut text: Vec<WCHAR> = Vec::with_capacity(buffer_size);
-        unsafe { text.set_len(buffer_size); }
+        let mut text: Vec<WCHAR> = vec![0; buffer_size.max(1)];
 
+        // The size of the buffer is passed in wParam, older versions of the control ignore it
         let mut tool = TTTOOLINFOW {
             cbSize: mem::size_of::<TTTOOLINFOW>() as UINT,
             uFlags: TTF_IDISHWND | TTF_SUBCLASS,
@@ -168,7 +168,7 @@ impl Tooltip {
         };
 
         let tool_ptr = &mut tool as *mut TTTOOLINFOW;
-        wh::send_message(handle, TTM_GETTEXTW, 0, tool_ptr as LPARAM);
+        wh::send_message(handle, TTM_GETTEXTW, text.len() as WPARAM, tool_ptr as LPARAM);
 
         from_utf16(&text)
     }

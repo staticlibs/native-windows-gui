@@ -9,7 +9,7 @@ use winapi::shared::basetsd::{DWORD_PTR, UINT_PTR};
 use winapi::um::winuser::{WNDPROC, NMHDR, IDCANCEL, IDOK};
 use winapi::um::commctrl::{NMTTDISPINFOW, SUBCLASSPROC};
 use super::base_helper::{CUSTOM_ID_BEGIN, to_utf16};
-use super::window_helper::{NOTICE_MESSAGE, NWG_INIT, NWG_TRAY, NWG_TIMER_TICK, NWG_TIMER_STOP};
+use super::window_helper::{get_window_class_name, NOTICE_MESSAGE, NWG_INIT, NWG_TRAY, NWG_TIMER_TICK, NWG_TIMER_STOP};
 use super::high_dpi;
 use super::panics;
 use super::subclass::{set_window_subclass, get_window_subclass, remove_window_subclass, def_subclass_proc};
@@ -17,8 +17,6 @@ use crate::controls::ControlHandle;
 use crate::{Event, EventData, NwgError};
 use std::{ptr, mem};
 use std::rc::Rc;
-use std::ffi::OsString;
-use std::os::windows::prelude::OsStringExt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 
@@ -497,13 +495,12 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
     use crate::events::*;
 
     use winapi::um::commctrl::TTN_GETDISPINFOW;
-    use winapi::um::winuser::{GetClassNameW, GetMenuItemID, GetSubMenu, VK_ESCAPE};
+    use winapi::um::winuser::{GetMenuItemID, GetSubMenu, VK_ESCAPE};
     use winapi::um::winuser::{WM_CLOSE, WM_COMMAND, WM_MENUCOMMAND, WM_TIMER, WM_NOTIFY, WM_HSCROLL, WM_VSCROLL, WM_LBUTTONDOWN, WM_LBUTTONUP,
       WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_MOVE, WM_PAINT, WM_MOUSEMOVE, WM_CONTEXTMENU, WM_INITMENUPOPUP, WM_MENUSELECT, WM_EXITSIZEMOVE,
       WM_ENTERSIZEMOVE, SIZE_MAXIMIZED, SIZE_MINIMIZED, WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_MOUSEWHEEL, WM_DROPFILES, GET_WHEEL_DELTA_WPARAM,
       WM_GETMINMAXINFO, WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_NCDESTROY};
     use winapi::um::shellapi::{NIN_BALLOONSHOW, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK};
-    use winapi::um::winnt::WCHAR;
     use winapi::shared::minwindef::{HIWORD, LOWORD};
 
     let user_callback: Rc<Callback> = borrow_callback(data);
@@ -576,11 +573,7 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
             let message = HIWORD(w as u32) as u16;
             let handle = ControlHandle::Hwnd(child_handle);
             
-            // Converting the class name into rust string might not be the most efficient way to do this
-            // It might be a good idea to just compare the class_name_raw
-            let mut class_name_raw: [WCHAR; 100] = [0; 100];
-            let count = GetClassNameW(child_handle, class_name_raw.as_mut_ptr(), 100) as usize;
-            let class_name = OsString::from_wide(&class_name_raw[..count]).into_string().unwrap_or("".to_string());
+            let class_name = get_window_class_name(child_handle);
 
             match &class_name as &str {
                 "Button" => callback(button_commands(message), NO_DATA, handle),
@@ -846,17 +839,9 @@ fn tree_data(m: u32, notif_raw: *const NMHDR) -> EventData {
             let data = unsafe { &*(notif_raw as *const NMTVDISPINFOW) };
             let new_psztext = data.item.pszText;
             if !new_psztext.is_null() {
-                let new_text_osstr = unsafe { u16_ptr_to_string(new_psztext) };
-                if let Ok(new_text) = new_text_osstr.into_string() {
-                    EventData::OnTreeViewEndItemEdit {
-                        f_cancel: false,
-                        new_text,
-                    }
-                } else {
-                    EventData::OnTreeViewEndItemEdit {
-                        f_cancel: false,
-                        new_text: String::from(""),
-                    }
+                EventData::OnTreeViewEndItemEdit {
+                    f_cancel: false,
+                    new_text: unsafe { crate::win32::base_helper::from_wide_ptr(new_psztext, None) },
                 }
             } else {
                 EventData::OnTreeViewEndItemEdit {
@@ -867,13 +852,6 @@ fn tree_data(m: u32, notif_raw: *const NMHDR) -> EventData {
         }
         _ => NO_DATA,
     }
-}
-
-unsafe fn u16_ptr_to_string(ptr: *const u16) -> OsString {
-    let len = (0..).take_while(|&i| *ptr.offset(i) != 0).count();
-    let slice = std::slice::from_raw_parts(ptr, len);
-
-    OsString::from_wide(slice)
 }
 
 #[cfg(not(feature="tree-view"))]
@@ -965,15 +943,10 @@ unsafe fn handle_tooltip_callback<'a>(notif: *mut NMTTDISPINFOW, callback: &dyn 
 }
 
 unsafe fn handle_default_notify_callback<'a>(notif_raw: *const NMHDR, callback: &dyn Fn(Event, EventData, ControlHandle)){
-    use winapi::um::winnt::WCHAR;
-    use winapi::um::winuser::GetClassNameW;
-
     let notif = &*notif_raw;
     let handle = ControlHandle::Hwnd(notif.hwndFrom);
 
-    let mut class_name_raw: [WCHAR; 100] = mem::zeroed();
-    let count = GetClassNameW(notif.hwndFrom, class_name_raw.as_mut_ptr(), 100) as usize;
-    let class_name = OsString::from_wide(&class_name_raw[..count]).into_string().unwrap_or("".to_string());
+    let class_name = get_window_class_name(notif.hwndFrom);
 
     let code = notif.code;
 
@@ -988,12 +961,6 @@ unsafe fn handle_default_notify_callback<'a>(notif_raw: *const NMHDR, callback: 
 }
 
 unsafe fn is_textbox_control(hwnd: HWND) -> bool {
-    use winapi::um::winnt::WCHAR;
-    use winapi::um::winuser::GetClassNameW;
-
-    let mut class_name_raw: [WCHAR; 100] = [0; 100];
-    let count = GetClassNameW(hwnd, class_name_raw.as_mut_ptr(), 100) as usize;
-    let class_name = OsString::from_wide(&class_name_raw[..count]).into_string().unwrap_or("".to_string());
-    
+    let class_name = get_window_class_name(hwnd);
     class_name == "Edit" || class_name == "RICHEDIT50W"
 }

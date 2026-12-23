@@ -176,16 +176,11 @@ impl<D: Display+Default> ListBox<D> {
 
         let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
         let select_count = match wh::send_message(handle, LB_GETSELCOUNT, 0, 0) {
-            LB_ERR => usize::max_value(),
+            LB_ERR | 0 => { return Vec::new(); },
             value => value as usize
         };
 
-        if select_count == usize::max_value() || usize::max_value() == 0 {
-            return Vec::new();
-        }
-
-        let mut indices_buffer: Vec<u32> = Vec::with_capacity(select_count);
-        unsafe { indices_buffer.set_len(select_count) };
+        let mut indices_buffer: Vec<u32> = vec![0; select_count];
 
         wh::send_message(
             handle,
@@ -210,9 +205,8 @@ impl<D: Display+Default> ListBox<D> {
         else {
             let index = index as usize;
             let length = (wh::send_message(handle, LB_GETTEXTLEN, index, 0) as usize) + 1;  // +1 for the terminating null character
-            let mut buffer: Vec<WCHAR> = Vec::with_capacity(length);
-            unsafe { buffer.set_len(length); }
-            wh::send_message(handle, LB_GETTEXT, index, buffer.as_ptr() as LPARAM);
+            let mut buffer: Vec<WCHAR> = vec![0; length];
+            wh::send_message(handle, LB_GETTEXT, index, buffer.as_mut_ptr() as LPARAM);
 
             Some(from_utf16(&buffer))
         }

@@ -500,8 +500,7 @@ impl TreeView {
 
         let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
 
-        let mut text_buffer = Vec::with_capacity(BUFFER_MAX);
-        unsafe { text_buffer.set_len(BUFFER_MAX); }
+        let mut text_buffer: Vec<u16> = vec![0; BUFFER_MAX];
 
         let mut item: TVITEMW = blank_item();
         item.mask = TVIF_TEXT | TVIF_HANDLE;

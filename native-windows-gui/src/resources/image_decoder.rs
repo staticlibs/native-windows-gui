@@ -205,10 +205,9 @@ impl ImageData {
         let (w, h) = self.size();
         let scanline = w * pixel_size;
         let buffer_size = (w * h * pixel_size) as usize;
-        let mut buffer: Vec<u8> = Vec::with_capacity(buffer_size);
+        let mut buffer: Vec<u8> = vec![0; buffer_size];
         
         let hr = unsafe {
-            buffer.set_len(buffer_size);
             (&*self.frame).CopyPixels(ptr::null(), scanline, buffer_size as u32, buffer.as_mut_ptr())
         };
 
@@ -236,12 +235,11 @@ impl ImageData {
         let [w, h] = size;
         let scanline = (w as u32) * pixel_size;
         let buffer_size = (scanline * (h as u32)) as usize;
-        let mut buffer: Vec<u8> = Vec::with_capacity(buffer_size);
+        let mut buffer: Vec<u8> = vec![0; buffer_size];
 
         let region = WICRect { X: x, Y: y, Width: w, Height: h };
         
         let hr = unsafe {
-            buffer.set_len(buffer_size);
             (&*self.frame).CopyPixels(&region, scanline, buffer_size as u32, buffer.as_mut_ptr())
         };
 

@@ -595,12 +595,10 @@ impl DropFiles {
         let mut files = Vec::with_capacity(len);
         unsafe {
             for i in 0..len {
-                // Need to add a +1 here for some reason
+                // The returned length does not include the null character
                 let buffer_size = (DragQueryFileW(self.drop, i as _, ptr::null_mut(), 0) + 1) as usize;
 
-                let mut buffer: Vec<u16> = Vec::with_capacity(buffer_size);
-                buffer.set_len(buffer_size);
-
+                let mut buffer: Vec<u16> = vec![0; buffer_size];
                 DragQueryFileW(self.drop, i as _, buffer.as_mut_ptr(), buffer_size as _);
 
                 files.push(from_utf16(&buffer));
