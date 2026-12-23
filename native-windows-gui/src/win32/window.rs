@@ -3,7 +3,7 @@ Native Windows GUI windowing base. Includes events dispatching and window creati
 
 Warning. Not for the faint of heart.
 */
-use winapi::shared::minwindef::{BOOL, UINT, DWORD, HMODULE, WPARAM, LPARAM, LRESULT};
+use winapi::shared::minwindef::{UINT, DWORD, HMODULE, WPARAM, LPARAM, LRESULT};
 use winapi::shared::windef::{HWND, HMENU, HBRUSH};
 use winapi::shared::basetsd::{DWORD_PTR, UINT_PTR};
 use winapi::um::winuser::{WNDPROC, NMHDR, IDCANCEL, IDOK};
@@ -11,6 +11,7 @@ use winapi::um::commctrl::{NMTTDISPINFOW, SUBCLASSPROC};
 use super::base_helper::{CUSTOM_ID_BEGIN, to_utf16};
 use super::window_helper::{NOTICE_MESSAGE, NWG_INIT, NWG_TRAY, NWG_TIMER_TICK, NWG_TIMER_STOP};
 use super::high_dpi;
+use super::subclass::{set_window_subclass, get_window_subclass, remove_window_subclass, def_subclass_proc};
 use crate::controls::ControlHandle;
 use crate::{Event, EventData, NwgError};
 use std::{ptr, mem};
@@ -26,8 +27,40 @@ static EVENT_HANDLER_ID: AtomicUsize = AtomicUsize::new(1);
 
 const NO_DATA: EventData = EventData::NoData;
 
-type RawCallback = dyn Fn(HWND, UINT, WPARAM, LPARAM) -> Option<LRESULT>;
-type Callback = dyn Fn(Event, EventData, ControlHandle) -> ();
+// Every subclassed window owns one strong reference to its callback. The reference is stored as a raw pointer in the subclass data, that's
+// why the callback is boxed: a pointer to a trait object does not fit in there. It is released when the handler is unbound or, at the
+// latest, when the window is destroyed.
+type RawCallback = Box<dyn Fn(HWND, UINT, WPARAM, LPARAM) -> Option<LRESULT>>;
+type Callback = Box<dyn Fn(Event, EventData, ControlHandle) -> ()>;
+
+/// Subclass the window and give it a reference to the callback
+unsafe fn bind_callback<C>(hwnd: HWND, proc: SUBCLASSPROC, id: UINT_PTR, callback: Rc<C>) {
+    let data = Rc::into_raw(callback);
+    if !set_window_subclass(hwnd, proc, id, data as DWORD_PTR) {
+        drop(Rc::from_raw(data));
+    }
+}
+
+/// Remove the subclass from the window and release its reference to the callback. Returns false if the window does not have the subclass.
+unsafe fn unbind_callback<C>(hwnd: HWND, proc: SUBCLASSPROC, id: UINT_PTR) -> bool {
+    match get_window_subclass(hwnd, proc, id) {
+        Some(data) => {
+            // Remove the window subclass before dropping the callback to prevent the
+            // subclass window procedure from being called during the drop.
+            remove_window_subclass(hwnd, proc, id);
+            drop(Rc::from_raw(data as *const C));
+            true
+        },
+        None => false
+    }
+}
+
+/// Get a reference to the callback that stays valid even if the callback unbinds itself
+unsafe fn borrow_callback<C>(data: DWORD_PTR) -> Rc<C> {
+    let callback = data as *const C;
+    Rc::increment_strong_count(callback);
+    Rc::from_raw(callback)
+}
 
 /**
     An opaque structure that represent a window subclass hook. 
@@ -83,31 +116,6 @@ pub fn full_bind_event_handler<F>(handle: &ControlHandle, f: F) -> EventHandler
 {
     use winapi::um::winuser::EnumChildWindows;
 
-    struct SetSubclassParam {
-        callback_ptr: *mut *const Callback,
-        subclass_id: UINT_PTR,
-    }
-
-    /**
-        Function that iters over a top level window and bind the events dispatch callback
-    */
-    unsafe extern "system" fn set_children_subclass(h: HWND, p: LPARAM) -> i32 {
-        let params_ptr = p as *mut SetSubclassParam;
-        let params = &*params_ptr;
-        
-        let cb: Rc<Callback> = Rc::from_raw(*params.callback_ptr);
-
-        // Simply increase the rc count because the callback
-        // will also be stored into the current children window. 
-        mem::forget(cb.clone());
-        SetWindowSubclass(h, Some(process_events), params.subclass_id, params.callback_ptr as UINT_PTR);
-
-        // Do not decrease the refcount
-        mem::forget(cb);
-
-        1
-    }
-
     /**
         Push the children window handle into the EventHandler
     */
@@ -119,33 +127,10 @@ pub fn full_bind_event_handler<F>(handle: &ControlHandle, f: F) -> EventHandler
     }
 
     let hwnd = handle.hwnd().expect("Cannot bind control with an handle of type");
+    let mut handles = vec![hwnd];
+    unsafe { EnumChildWindows(hwnd, Some(handler_children), (&mut handles as *mut Vec<HWND>) as LPARAM); }
 
-    // The callback function must be passed to each children of the control
-    // To do so, we must RC the callback
-    let callback: Rc<Callback> = Rc::new(f);
-    let callback_box: Box<*const Callback> = Box::new(Rc::into_raw(callback));
-    let callback_ptr: *mut *const Callback = Box::into_raw(callback_box);
-    
-    let callback_fn: SUBCLASSPROC = Some(process_events);
-    let subclass_id = EVENT_HANDLER_ID.fetch_add(1, Ordering::SeqCst);
-    let mut handler = EventHandler {
-        handles: vec![hwnd],
-        id: callback_fn,
-        subclass_id,
-    };
-
-
-    let params = Box::new(SetSubclassParam { callback_ptr, subclass_id });
-    let params_ptr: *mut SetSubclassParam = Box::into_raw(params);
-
-    unsafe {
-        EnumChildWindows(hwnd, Some(handler_children), (&mut handler.handles as *mut Vec<HWND>) as LPARAM);
-        EnumChildWindows(hwnd, Some(set_children_subclass), params_ptr as LPARAM);
-        SetWindowSubclass(hwnd, callback_fn, subclass_id, callback_ptr as UINT_PTR);
-        Box::from_raw(params_ptr);
-    }
-
-    handler
+    bind_handles(handles, f)
 }
 
 
@@ -167,65 +152,34 @@ pub fn bind_event_handler<F>(handle: &ControlHandle, parent_handle: &ControlHand
     let hwnd = handle.hwnd().expect("Cannot bind control with an handle of type");
     let parent_hwnd = parent_handle.hwnd().expect("Cannot bind control with an handle of type");
     
-    let callback: Rc<Callback> = Rc::new(f);
-    let parent_callback = callback.clone();
+    bind_handles(vec![hwnd, parent_hwnd], f)
+}
 
-    let callback_box: Box<*const Callback> = Box::new(Rc::into_raw(callback));
-    let callback_box_parent: Box<*const Callback> = Box::new(Rc::into_raw(parent_callback));
-
-    let callback_ptr: *mut *const Callback = Box::into_raw(callback_box);
-    let callback_ptr_parent: *mut *const Callback = Box::into_raw(callback_box_parent);
-
-    let callback_fn: SUBCLASSPROC = Some(process_events);
+fn bind_handles<F>(handles: Vec<HWND>, f: F) -> EventHandler
+    where F: Fn(Event, EventData, ControlHandle) -> () + 'static
+{
+    let id: SUBCLASSPROC = Some(process_events);
     let subclass_id = EVENT_HANDLER_ID.fetch_add(1, Ordering::SeqCst);
-    let handler = EventHandler {
-        handles: vec![hwnd, parent_hwnd],
-        id: callback_fn,
-        subclass_id,
-    };
 
-    unsafe {
-        SetWindowSubclass(hwnd, callback_fn, subclass_id, callback_ptr as UINT_PTR);
-        SetWindowSubclass(parent_hwnd, callback_fn, subclass_id, callback_ptr_parent as UINT_PTR);
+    let callback: Rc<Callback> = Rc::new(Box::new(f));
+    for &handle in handles.iter() {
+        unsafe { bind_callback(handle, id, subclass_id, callback.clone()); }
     }
 
-    handler
+    EventHandler { handles, id, subclass_id }
 }
 
 
 /**
     Free all associated callbacks with the event handler.
 
-    This function will panic if the handler was already freed.
+    Windows that were destroyed in the meantime already released the callback. It is fine to call this function for them,
+    and also to call it twice.
 */
 pub fn unbind_event_handler(handler: &EventHandler)
 {
-    let id = handler.id;
-    let subclass_id = handler.subclass_id;
-    let mut callback_ptr: *mut *const Callback = ptr::null_mut();
-
     for &handle in handler.handles.iter() {
-        unsafe { 
-            let mut callback_value: UINT_PTR = 0;
-            let result = GetWindowSubclass(handle, id, subclass_id, &mut callback_value);
-            if result == 0 {
-                panic!("Parent of hander was either freed or is already unbound");
-            }
-
-            callback_ptr = callback_value as *mut *const Callback;
-            let callback: Rc<Callback> = Rc::from_raw(*callback_ptr);
-
-            // Remove the window subclass before dropping the callback to prevent the
-            // subclass window procedure from being called during the drop.
-            RemoveWindowSubclass(handle, id, subclass_id);
-
-            mem::drop(callback);
-        };
-    }
-
-    // Finally free the pointer to the pointer to the callback
-    unsafe {
-        Box::from_raw(callback_ptr);
+        unsafe { unbind_callback::<Callback>(handle, handler.id, handler.subclass_id); }
     }
 }
 
@@ -238,17 +192,13 @@ pub(crate) fn bind_raw_event_handler_inner<F>(handle: &ControlHandle, handler_id
     let handle = match handle {
         &ControlHandle::Hwnd(h) => unsafe {
             // Check if the handler is already bound to the control
-            let mut tmp_value = 0;
-            let result = GetWindowSubclass(h, subclass_proc, handler_id, &mut tmp_value);
-            if result != 0 {
+            if get_window_subclass(h, subclass_proc, handler_id).is_some() {
                 return Err(NwgError::events_binding(format!("Events id {} is already present on this", handler_id)))
             }
 
             // Bind the callback
-            let boxed_proc: Box<RawCallback> = Box::new(f);
-            let boxed_proc_wrapper: Box<*mut RawCallback> = Box::new(Box::into_raw(boxed_proc));
-            let proc_data: *mut *mut RawCallback = Box::into_raw(boxed_proc_wrapper);
-            SetWindowSubclass(h, subclass_proc, handler_id, proc_data as UINT_PTR);
+            let callback: Rc<RawCallback> = Rc::new(Box::new(f));
+            bind_callback(h, subclass_proc, handler_id, callback);
 
             h
         },
@@ -313,13 +263,14 @@ where F: Fn(HWND, UINT, WPARAM, LPARAM) -> Option<LRESULT> + 'static
 pub fn has_raw_handler(handle: &ControlHandle, handler_id: UINT_PTR) -> bool {
     let handle = handle.hwnd().expect("This type of control cannot have a raw handler.");
     let subclass_proc: SUBCLASSPROC = Some(process_raw_events);
-    let mut tmp_value = 0;
-    unsafe { GetWindowSubclass(handle, subclass_proc, handler_id, &mut tmp_value) != 0 }
+    unsafe { get_window_subclass(handle, subclass_proc, handler_id).is_some() }
 }
 
 /**
     Remove the raw event handler from the associated window.
-    Calling unbind twice or trying to unbind an handler after destroying its parent will cause the function to panic.
+    Calling unbind twice or trying to unbind an handler after destroying its parent returns an error.
+
+    A handler can unbind itself while it is running.
 */
 pub fn unbind_raw_event_handler(handler: &RawEventHandler) -> Result<(), NwgError>
 {
@@ -327,29 +278,15 @@ pub fn unbind_raw_event_handler(handler: &RawEventHandler) -> Result<(), NwgErro
     let handler_id = handler.handler_id;
     let handle = handler.handle;
 
-    unsafe {
-        let mut callback_value: UINT_PTR = 0;
-        let result = GetWindowSubclass(handle, subclass_proc, handler_id, &mut callback_value);
-        if result == 0 {
-            let err = format!(concat!(
-                "Could not fetch raw event handler #{:?}.",
-                "This can happen if the control ({:?}) was freed or",
-                "if this raw event handler was already unbound"
-            ), handler_id, handle);
-            return Err(NwgError::EventsBinding(err));
-        }
-
-        let callback_wrapper_ptr = callback_value as *mut *mut RawCallback;
-        let callback_wrapper: Box<*mut RawCallback> = Box::from_raw(callback_wrapper_ptr);
-        let callback: Box<RawCallback> = Box::from_raw(*callback_wrapper);
-        
-        // Remove the window subclass before dropping the callback to prevent the
-        // subclass window procedure from being called during the drop.
-        RemoveWindowSubclass(handle, subclass_proc, handler_id);
-
-        mem::drop(callback);
-
+    if unsafe { unbind_callback::<RawCallback>(handle, subclass_proc, handler_id) } {
         Ok(())
+    } else {
+        let err = format!(concat!(
+            "Could not fetch raw event handler #{:?}. ",
+            "This can happen if the control ({:?}) was freed or ",
+            "if this raw event handler was already unbound"
+        ), handler_id, handle);
+        Err(NwgError::EventsBinding(err))
     }
 }
 
@@ -558,20 +495,20 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
     use std::char;
     use crate::events::*;
 
-    use winapi::um::commctrl::{DefSubclassProc, TTN_GETDISPINFOW};
+    use winapi::um::commctrl::TTN_GETDISPINFOW;
     use winapi::um::winuser::{GetClassNameW, GetMenuItemID, GetSubMenu};
     use winapi::um::winuser::{WM_CLOSE, WM_COMMAND, WM_MENUCOMMAND, WM_TIMER, WM_NOTIFY, WM_HSCROLL, WM_VSCROLL, WM_LBUTTONDOWN, WM_LBUTTONUP,
       WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_MOVE, WM_PAINT, WM_MOUSEMOVE, WM_CONTEXTMENU, WM_INITMENUPOPUP, WM_MENUSELECT, WM_EXITSIZEMOVE,
       WM_ENTERSIZEMOVE, SIZE_MAXIMIZED, SIZE_MINIMIZED, WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_MOUSEWHEEL, WM_DROPFILES, GET_WHEEL_DELTA_WPARAM,
-      WM_GETMINMAXINFO, WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_SYSKEYDOWN, WM_SYSKEYUP};
+      WM_GETMINMAXINFO, WM_ENTERMENULOOP, WM_EXITMENULOOP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_NCDESTROY};
     use winapi::um::shellapi::{NIN_BALLOONSHOW, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK};
     use winapi::um::winnt::WCHAR;
     use winapi::shared::minwindef::{HIWORD, LOWORD};
 
-    let callback_ptr = data as *mut *const Callback;
-    Rc::increment_strong_count(*callback_ptr);
-    let callback = Rc::from_raw(*callback_ptr);
-    let callback = &*callback;
+    let user_callback: Rc<Callback> = borrow_callback(data);
+    let callback = |event: Event, data: EventData, handle: ControlHandle| {
+        user_callback(event, data, handle);
+    };
 
     let base_handle = ControlHandle::Hwnd(hwnd);
 
@@ -602,8 +539,8 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
             };
         
             match code {
-                TTN_GETDISPINFOW => handle_tooltip_callback(l as *mut NMTTDISPINFOW, callback),
-                _ => handle_default_notify_callback(l as *const NMHDR, callback)
+                TTN_GETDISPINFOW => handle_tooltip_callback(l as *mut NMTTDISPINFOW, &callback),
+                _ => handle_default_notify_callback(l as *const NMHDR, &callback)
             }
         },
         WM_MENUCOMMAND => {
@@ -727,10 +664,14 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
                 return 0;
             }
         },
+        WM_NCDESTROY => {
+            // Last message of the window
+            unbind_callback::<Callback>(hwnd, Some(process_events), id);
+        },
         _ => {}
     }
 
-    DefSubclassProc(hwnd, msg, w, l)
+    def_subclass_proc(hwnd, msg, w, l)
 }
 
 /**
@@ -738,15 +679,19 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
 */
 #[allow(unused_variables)]
 unsafe extern "system" fn process_raw_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM, id: UINT_PTR, data: DWORD_PTR) -> LRESULT {
-    let callback_wrapper_ptr = data as *mut *mut RawCallback;
-    let callback: Box<RawCallback> = Box::from_raw(*callback_wrapper_ptr);
+    use winapi::um::winuser::WM_NCDESTROY;
 
+    let callback: Rc<RawCallback> = borrow_callback(data);
     let result = callback(hwnd, msg, w, l);
-    Box::into_raw(callback);
+
+    if msg == WM_NCDESTROY {
+        // Last message of the window
+        unbind_callback::<RawCallback>(hwnd, Some(process_raw_events), id);
+    }
 
     match result {
         Some(r) => r,
-        None => ::winapi::um::commctrl::DefSubclassProc(hwnd, msg, w, l)
+        None => def_subclass_proc(hwnd, msg, w, l)
     }
 }
 
@@ -1011,7 +956,7 @@ unsafe fn listbox_commands(m: u16) -> Event {
     }
 }
 
-unsafe fn handle_tooltip_callback<'a>(notif: *mut NMTTDISPINFOW, callback: &Callback) {
+unsafe fn handle_tooltip_callback<'a>(notif: *mut NMTTDISPINFOW, callback: &dyn Fn(Event, EventData, ControlHandle)) {
     use crate::events::ToolTipTextData;
 
     let notif = &mut *notif;
@@ -1020,7 +965,7 @@ unsafe fn handle_tooltip_callback<'a>(notif: *mut NMTTDISPINFOW, callback: &Call
     callback(Event::OnTooltipText, data, handle);
 }
 
-unsafe fn handle_default_notify_callback<'a>(notif_raw: *const NMHDR, callback: &Callback){
+unsafe fn handle_default_notify_callback<'a>(notif_raw: *const NMHDR, callback: &dyn Fn(Event, EventData, ControlHandle)){
     use winapi::um::winnt::WCHAR;
     use winapi::um::winuser::GetClassNameW;
 
@@ -1053,117 +998,3 @@ unsafe fn is_textbox_control(hwnd: HWND) -> bool {
     
     class_name == "Edit" || class_name == "RICHEDIT50W"
 }
-
-//
-// Hack to make `GetWindowSubclass` work on GNU
-//
-
-#[cfg(target_env="gnu")] use std::{sync::Mutex, collections::HashMap};
-
-#[cfg(target_env="gnu")]
-type SubclassId = (usize, usize, UINT_PTR);
-
-#[cfg(target_env="gnu")]
-static mut SUBCLASS_COLLECTION: Option<Mutex<HashMap<SubclassId, DWORD_PTR>>> = None;
-
-
-#[cfg(target_env="gnu")]
-#[allow(non_snake_case)]
-unsafe fn GetWindowSubclass(hwnd: HWND, proc: SUBCLASSPROC, uid: UINT_PTR, data: *mut DWORD_PTR) -> BOOL {
-    if SUBCLASS_COLLECTION.is_none() {
-        SUBCLASS_COLLECTION = Some(Mutex::new(HashMap::new()));
-    }
-
-    let proc_id = match proc {
-        Some(p) => p as usize,
-        None => 0
-    };
-
-    let id = (hwnd as usize, proc_id, uid);
-    match SUBCLASS_COLLECTION.as_ref() {
-        Some(collection_mutex) => {
-            let collection = collection_mutex.lock().unwrap();
-            match collection.get(&id) {
-                Some(v) => { *data = *v; 1 },
-                None => { 0 }
-            }
-        },
-        None => unreachable!()
-    }
-}
-
-#[cfg(target_env="gnu")]
-#[allow(non_snake_case)]
-unsafe fn SetWindowSubclass(hwnd: HWND, proc: SUBCLASSPROC, uid: UINT_PTR, data: DWORD_PTR) -> BOOL {
-    use winapi::um::commctrl::SetWindowSubclass;
-
-    if SUBCLASS_COLLECTION.is_none() {
-        SUBCLASS_COLLECTION = Some(Mutex::new(HashMap::new()));
-    }
-
-    let proc_id = match proc {
-        Some(p) => p as usize,
-        None => 0
-    };
-
-    let id = (hwnd as usize, proc_id, uid);
-    match SUBCLASS_COLLECTION.as_ref() {
-        Some(collection_mutex) => {
-            let mut collection = collection_mutex.lock().unwrap();
-            collection.insert(id, data);
-        },
-        None => unreachable!()
-    }
-
-
-    SetWindowSubclass(hwnd, proc, uid, data)
-}
-
-
-#[cfg(target_env="gnu")]
-#[allow(non_snake_case)]
-unsafe fn RemoveWindowSubclass(hwnd: HWND, proc: SUBCLASSPROC, uid: UINT_PTR) -> BOOL {
-    use winapi::um::commctrl::RemoveWindowSubclass;
-
-    if SUBCLASS_COLLECTION.is_none() {
-        SUBCLASS_COLLECTION = Some(Mutex::new(HashMap::new()));
-    }
-
-    let proc_id = match proc {
-        Some(p) => p as usize,
-        None => 0
-    };
-
-    let id = (hwnd as usize, proc_id, uid);
-    match SUBCLASS_COLLECTION.as_ref() {
-        Some(collection_mutex) => {
-            let mut collection = collection_mutex.lock().unwrap();
-            collection.remove(&id);
-        },
-        None => unreachable!()
-    }
-
-    RemoveWindowSubclass(hwnd, proc, uid)
-}
-
-#[cfg(not(target_env="gnu"))]
-#[allow(non_snake_case)]
-unsafe fn GetWindowSubclass(hwnd: HWND, proc: SUBCLASSPROC, uid: UINT_PTR, data: *mut DWORD_PTR) -> BOOL {
-    use winapi::um::commctrl::GetWindowSubclass;
-    GetWindowSubclass(hwnd, proc, uid, data)
-}
-
-#[cfg(not(target_env="gnu"))]
-#[allow(non_snake_case)]
-unsafe fn SetWindowSubclass(hwnd: HWND, proc: SUBCLASSPROC, uid: UINT_PTR, data: DWORD_PTR) -> BOOL {
-    use winapi::um::commctrl::SetWindowSubclass;
-    SetWindowSubclass(hwnd, proc, uid, data)
-}
-
-#[cfg(not(target_env="gnu"))]
-#[allow(non_snake_case)]
-unsafe fn RemoveWindowSubclass(hwnd: HWND, proc: SUBCLASSPROC, uid: UINT_PTR) -> BOOL {
-    use winapi::um::commctrl::RemoveWindowSubclass;
-    RemoveWindowSubclass(hwnd, proc, uid)
-}
-
