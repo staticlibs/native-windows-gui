@@ -1,7 +1,7 @@
 use crate::controls::ControlHandle;
 use crate::NwgError;
 use crate::win32::window_helper as wh;
-use std::{thread, time::{Duration, Instant}, sync::{Mutex, Arc}};
+use std::{thread, time::{Duration, Instant}, sync::{Condvar, Mutex, MutexGuard}};
 
 use winapi::um::winuser::SendNotifyMessageW;
 use winapi::shared::minwindef::{WPARAM, LPARAM};
@@ -10,61 +10,10 @@ use winapi::shared::windef::HWND;
 const NOT_BOUND: &'static str = "AnimationTimer is not yet bound to a winapi object";
 const BAD_HANDLE: &'static str = "INTERNAL ERROR: AnimationTimer handle is not Timer!";
 
-lazy_static! {
-    
-    static ref THREAD_STATE: Arc<Mutex<AnimationThread>> = {
-        let state = AnimationThread {
-            timers: Vec::new(),
-        };
+static THREAD_STATE: Mutex<AnimationThread> = Mutex::new(AnimationThread { started: false, timers: Vec::new() });
 
-        let state = Arc::new(Mutex::new(state));
-        let shared_state = state.clone();
-        
-        thread::spawn(move || {
-            let sleep_time = Duration::from_millis(1);
-
-            loop {
-                let mut state = shared_state.lock().unwrap();
-
-                for (id, timer) in state.timers.iter_mut().enumerate() {
-                    let timer = match timer.as_mut() {
-                        Some(t) => match t.active {
-                            true => t,
-                            false => { continue; }
-                        },
-                        None => { continue; }
-                    };
-
-                    if timer.last_tick.elapsed() > timer.interval {
-                        AnimationThread::timer_tick(id as u32, timer.hwnd);
-                        timer.last_tick = Instant::now();
-                        timer.current_tick += 1;
-
-                        if Some(timer.current_tick) == timer.max_tick {
-                            AnimationThread::timer_stop(id as u32, timer.hwnd);
-                            timer.active = false;
-
-                            // Must not trigger timer_stop twice due to birthtime
-                            continue;
-                        }
-                    }
-
-                    if let Some(lf) = timer.lifetime {
-                        if timer.birthtime.elapsed() > lf {
-                            AnimationThread::timer_stop(id as u32, timer.hwnd);
-                            timer.active = false;
-                        }
-                    }
-                }
-
-                drop(state);
-                thread::sleep(sleep_time);
-            }
-        });
-
-        state
-    };
-}
+/// Wakes the thread when a timer is started
+static TIMER_STARTED: Condvar = Condvar::new();
 
 #[derive(Copy, Clone)]
 struct InnerTimer {
@@ -79,14 +28,73 @@ struct InnerTimer {
 }
 
 struct AnimationThread {
+    started: bool,
     timers: Vec<Option<InnerTimer>>,
 }
 
 impl AnimationThread {
 
+    fn lock() -> MutexGuard<'static, AnimationThread> {
+        THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Body of the thread. It sleeps while no timer is active.
+    fn run() {
+        let sleep_time = Duration::from_millis(1);
+
+        loop {
+            let mut state = Self::lock();
+            while !state.timers.iter().flatten().any(|t| t.active) {
+                state = TIMER_STARTED.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+
+            state.tick();
+
+            drop(state);
+            thread::sleep(sleep_time);
+        }
+    }
+
+    fn tick(&mut self) {
+        for (id, timer) in self.timers.iter_mut().enumerate() {
+            let timer = match timer.as_mut() {
+                Some(t) if t.active => t,
+                _ => { continue; }
+            };
+
+            if timer.last_tick.elapsed() > timer.interval {
+                AnimationThread::timer_tick(id as u32, timer.hwnd);
+                timer.last_tick = Instant::now();
+                timer.current_tick += 1;
+
+                if Some(timer.current_tick) == timer.max_tick {
+                    AnimationThread::timer_stop(id as u32, timer.hwnd);
+                    timer.active = false;
+
+                    // Must not trigger timer_stop twice due to birthtime
+                    continue;
+                }
+            }
+
+            if let Some(lf) = timer.lifetime {
+                if timer.birthtime.elapsed() > lf {
+                    AnimationThread::timer_stop(id as u32, timer.hwnd);
+                    timer.active = false;
+                }
+            }
+        }
+    }
+
     fn add_timer(inner: InnerTimer) -> u32 {
-        let mut state = THREAD_STATE.lock().unwrap();
-        
+        let mut state = AnimationThread::lock();
+
+        if !state.started {
+            state.started = true;
+            thread::spawn(AnimationThread::run);
+        }
+
+        TIMER_STARTED.notify_one();
+
         let empty = state.timers
             .iter_mut()
             .enumerate()
@@ -105,16 +113,17 @@ impl AnimationThread {
     }
 
     fn reset_timer(id: u32) {
-        let mut state = THREAD_STATE.lock().unwrap();
+        let mut state = AnimationThread::lock();
         if let Some(Some(t)) = state.timers.get_mut(id as usize) {
             t.active = true;
             t.birthtime = Instant::now();
             t.current_tick = 0;
+            TIMER_STARTED.notify_one();
         }
     }
 
     fn update_timer(id: u32, interval: Option<Duration>, lifetime: Option<Option<Duration>>, max_tick: Option<Option<u64>>) {
-        let mut state = THREAD_STATE.lock().unwrap();
+        let mut state = AnimationThread::lock();
         if let Some(Some(t)) = state.timers.get_mut(id as usize) {
             if let Some(v) = interval {
                 t.interval = v;
@@ -131,14 +140,14 @@ impl AnimationThread {
     }
 
     fn stop_timer(id: u32) {
-        let mut state = THREAD_STATE.lock().unwrap();
+        let mut state = AnimationThread::lock();
         if let Some(Some(t)) = state.timers.get_mut(id as usize) {
             t.active = false;
         }
     }
 
     fn remove_timer(id: u32) {
-        let mut state = THREAD_STATE.lock().unwrap();
+        let mut state = AnimationThread::lock();
         if let Some(t) = state.timers.get_mut(id as usize) {
             *t = None;
         }
