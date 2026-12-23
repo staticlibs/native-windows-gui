@@ -1,0 +1,43 @@
+name: "Windows"
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: build
+      run: cargo build --workspace --locked
+    - name: test
+      run: cargo test -p native-windows-gui -p native-windows-derive --locked
+    - name: lint
+      run: cargo clippy -p native-windows-gui -p native-windows-derive --locked -- -A clippy::all -D clippy::correctness -D warnings
+
+  # Every control can be built without the other ones
+  features:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: check
+      shell: bash
+      run: |
+        rustup target add x86_64-pc-windows-gnu
+        features=$(sed -n '/^\[features\]/,/^\[package/s/^\([a-z_-]*\) = \[.*/\1/p' native-windows-gui/Cargo.toml | grep -v -x -e default -e all)
+        cd native-windows-gui
+        cargo check --locked --no-default-features
+        for f in $features; do echo "== $f"; cargo check --locked --no-default-features --features "$f"; done
+        cargo check --locked --features "high-dpi no-styling raw-win-handle"
+        cargo check --locked --target x86_64-pc-windows-gnu
+
+  minimum-rust-version:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: check
+      run: |
+        rustup toolchain install 1.70.0 --profile minimal
+        cargo +1.70.0 check -p native-windows-gui --locked

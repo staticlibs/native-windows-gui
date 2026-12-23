@@ -6,7 +6,7 @@ edition = "2018"
 
 description = "A very light and simple rust GUI library"
 
-repository = "https://github.com/gabdube/native-windows-gui"
+repository = "https://github.com/staticlibs/native-windows-gui"
 documentation = "https://gabdube.github.io/native-windows-gui/native-windows-docs/index.html"
 
 license = "MIT"
@@ -15,6 +15,7 @@ keywords = ["gui", "ui", "windows"]
 
 [lib]
 proc-macro = true
+doctest = false # The snippets in the documentation are not complete programs
 
 [dependencies]
 proc-macro-crate = "0.1.5"
