@@ -4,7 +4,7 @@ use winapi::um::commctrl::{
     LVS_ICON, LVS_SMALLICON, LVS_LIST, LVS_REPORT, LVS_NOCOLUMNHEADER, LVCOLUMNW, LVCFMT_LEFT, LVCFMT_RIGHT, LVCFMT_CENTER, LVCFMT_JUSTIFYMASK,
     LVCFMT_IMAGE, LVCFMT_BITMAP_ON_RIGHT, LVCFMT_COL_HAS_IMAGES, LVITEMW, LVIF_TEXT, LVCF_WIDTH, LVCF_TEXT, LVS_EX_GRIDLINES, LVS_EX_BORDERSELECT,
     LVS_EX_AUTOSIZECOLUMNS, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT, LVS_SINGLESEL, LVCF_FMT, LVIF_IMAGE, LVS_SHOWSELALWAYS,
-    LVS_EX_HEADERDRAGDROP, LVS_EX_HEADERINALLVIEWS, LVM_GETHEADER, HDITEMW, HDI_FORMAT, HDM_GETITEMW, HDF_SORTUP, HDF_SORTDOWN, HDM_SETITEMW
+    LVS_AUTOARRANGE, LVS_EX_CHECKBOXES, LVS_EX_HEADERDRAGDROP, LVS_EX_HEADERINALLVIEWS, LVM_GETHEADER, HDITEMW, HDI_FORMAT, HDM_GETITEMW, HDF_SORTUP, HDF_SORTDOWN, HDM_SETITEMW
 };
 use super::{ControlBase, ControlHandle};
 use crate::win32::window_helper as wh;
@@ -30,6 +30,7 @@ bitflags! {
         * NO_HEADER: Remove the headers in Detailed view (ON by default, use `ListView::set_headers_enabled` to enable headers)
         * SINGLE_SELECTION: Only one item can be selected
         * ALWAYS_SHOW_SELECTION: Shows the selected list view item when the control is not in focus
+        * AUTO_ARRANGE: Keep the items arranged in the icon views, so that the user cannot drag them out of place
     */
     pub struct ListViewFlags: u32 {
         const VISIBLE = WS_VISIBLE;
@@ -39,6 +40,8 @@ bitflags! {
         const SINGLE_SELECTION = LVS_SINGLESEL;
 
         const ALWAYS_SHOW_SELECTION = LVS_SHOWSELALWAYS;
+
+        const AUTO_ARRANGE = LVS_AUTOARRANGE;
 
         // Remove the headers in Detailed view (ON by default due to backward compatibility)
         // TODO: OFF by default in next major releases
@@ -57,6 +60,7 @@ bitflags! {
         * FULL_ROW_SELECT: When an item is selected, the item and all its subitems are highlighted. Only in detailed view 
         * HEADER_DRAG_DROP: The user can drag and drop the headers to rearrage them 
         * HEADER_IN_ALL_VIEW: Show the header in all view (not just report)
+        * CHECK_BOXES: Show a check box next to each item. See `ListView::row_checked`
     */
     pub struct ListViewExFlags: u32 {
         const NONE = 0;
@@ -66,7 +70,7 @@ bitflags! {
         const FULL_ROW_SELECT = LVS_EX_FULLROWSELECT;
         const HEADER_DRAG_DROP = LVS_EX_HEADERDRAGDROP;
         const HEADER_IN_ALL_VIEW = LVS_EX_HEADERINALLVIEWS;
-
+        const CHECK_BOXES = LVS_EX_CHECKBOXES;
     }
 }
 
@@ -605,12 +609,42 @@ impl ListView {
         wh::send_message(handle, LVM_SETCOLUMNWIDTH , column_index as _, width);
     }
 
-    /// Returns the width of a column
+    /// Returns the width of the first column. See `column_width_at` for the other ones.
     pub fn column_width(&self) -> usize {
+        self.column_width_at(0)
+    }
+
+    /// Returns the width of a column. Returns 0 if there is no column at the index.
+    pub fn column_width_at(&self, column_index: usize) -> usize {
         use winapi::um::commctrl::LVM_GETCOLUMNWIDTH;
 
         let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
-        wh::send_message(handle, LVM_GETCOLUMNWIDTH, 0, 0) as usize
+        wh::send_message(handle, LVM_GETCOLUMNWIDTH, column_index as _, 0) as usize
+    }
+
+    /// Returns true if the check box of the row is checked. Requires the `ListViewExFlags::CHECK_BOXES` flag.
+    pub fn row_checked(&self, row_index: usize) -> bool {
+        use winapi::um::commctrl::{LVM_GETITEMSTATE, LVIS_STATEIMAGEMASK};
+
+        let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
+        let state = wh::send_message(handle, LVM_GETITEMSTATE, row_index as _, LVIS_STATEIMAGEMASK as _) as u32;
+
+        // The state image is 1 for an empty box and 2 for a checked one
+        (state & LVIS_STATEIMAGEMASK) >> 12 == 2
+    }
+
+    /// Check or uncheck the check box of a row. Requires the `ListViewExFlags::CHECK_BOXES` flag.
+    /// Raises `OnListViewItemChanged`, just as if the user clicked on the check box.
+    pub fn set_row_checked(&self, row_index: usize, checked: bool) {
+        use winapi::um::commctrl::{LVM_SETITEMSTATE, LVIS_STATEIMAGEMASK};
+
+        let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
+
+        let mut item: LVITEMW = unsafe { mem::zeroed() };
+        item.stateMask = LVIS_STATEIMAGEMASK;
+        item.state = (checked as u32 + 1) << 12;
+
+        wh::send_message(handle, LVM_SETITEMSTATE, row_index as _, &mut item as *mut LVITEMW as _);
     }
 
     /// Select or unselect an item at `row_index`. Does nothing if the index is out of bounds.
