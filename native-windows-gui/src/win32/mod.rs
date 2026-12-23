@@ -113,9 +113,10 @@ pub fn enable_visual_styles() {
     use winapi::shared::basetsd::ULONG_PTR;
     use winapi::um::fileapi::{GetTempFileNameW, GetTempPathW};
     use winapi::um::winbase::{ACTCTXW, CreateActCtxW, ActivateActCtx};
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
 
-    const MANIFEST_CONTENT: &str = r#"
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?> 
+    // The XML declaration must be at the very beginning
+    const MANIFEST_CONTENT: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?> 
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
     <description>native-windows-gui comctl32 manifest</description> 
     <dependency>
@@ -132,7 +133,7 @@ pub fn enable_visual_styles() {
         return;
     }
     let mut tmp_path = [0u16; MAX_PATH]; // Smaller than above, but these are the respective maximums for each function.
-    let prefix = ['n' as u16, 'w' as u16, 'g' as u16];
+    let prefix = ['n' as u16, 'w' as u16, 'g' as u16, 0];
     if unsafe { GetTempFileNameW(tmp_dir.as_ptr(), prefix.as_ptr(), 0, tmp_path.as_mut_ptr())} == 0 {
         return;
     }
@@ -143,7 +144,7 @@ pub fn enable_visual_styles() {
 
     let mut activation_cookie: ULONG_PTR = 0;
     let mut act_ctx = ACTCTXW {
-        cbSize: mem::size_of::<ACTCTXW> as ULONG,
+        cbSize: mem::size_of::<ACTCTXW>() as ULONG,
         dwFlags: ACTCTX_FLAG_SET_PROCESS_DEFAULT,
         lpSource: manifest_path_raw.as_ptr(),
         wProcessorArchitecture: 0,
@@ -156,7 +157,9 @@ pub fn enable_visual_styles() {
 
     unsafe {
         let handle = CreateActCtxW(&mut act_ctx);
-        ActivateActCtx(handle, &mut activation_cookie);
+        if handle != INVALID_HANDLE_VALUE {
+            ActivateActCtx(handle, &mut activation_cookie);
+        }
     }
 
     let _ = fs::remove_file(&manifest_path);

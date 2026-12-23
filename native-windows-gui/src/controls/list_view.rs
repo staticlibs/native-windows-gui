@@ -850,16 +850,18 @@ impl ListView {
 
     /// Returns the number of columns in the list view
     pub fn column_len(&self) -> usize {
-        use winapi::um::commctrl::LVM_GETCOLUMNWIDTH;
+        use winapi::um::commctrl::HDM_GETITEMCOUNT;
 
         let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
 
-        let mut count = 0;
-        while wh::send_message(handle, LVM_GETCOLUMNWIDTH, count, 0) != 0 {
-            count += 1;
+        // Only the Detailed style has a header
+        let header = wh::send_message(handle, LVM_GETHEADER, 0, 0);
+        if header == 0 {
+            return 0;
         }
 
-        count
+        // The result is -1 on errors
+        wh::send_message(header as _, HDM_GETITEMCOUNT, 0, 0).max(0) as usize
     }
 
     /// Preallocate space for n number of item in the whole control.
