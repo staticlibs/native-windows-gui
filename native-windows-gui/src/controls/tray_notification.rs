@@ -4,6 +4,7 @@ use super::{ControlBase, ControlHandle};
 use crate::win32::base_helper::to_utf16;
 use crate::win32::window_helper as wh;
 use crate::{Icon, NwgError};
+use winapi::um::winnt::WCHAR;
 use std::{mem, ptr};
 
 const NOT_BOUND: &'static str = "TrayNotification is not yet bound to a winapi object";
@@ -133,11 +134,7 @@ impl TrayNotification {
             
             data.uFlags = NIF_TIP | NIF_SHOWTIP;
             
-            let tip_v = to_utf16(tip);
-            let length = if tip_v.len() >= 128 { 127 } else { tip_v.len() };
-            for i in 0..length {
-                data.szTip[i] = tip_v[i];
-            }
+            copy_text(tip, &mut data.szTip);
 
             Shell_NotifyIconW(NIM_MODIFY, &mut data);
         }
@@ -198,21 +195,8 @@ impl TrayNotification {
             data.dwInfoFlags = flags.unwrap_or(default_flags).bits();
             data.hBalloonIcon = icon.map(|i| i.handle as HICON).unwrap_or(ptr::null_mut());
             
-            let info_v = to_utf16(text);
-            let length = if info_v.len() >= 256 { 255 } else { info_v.len() };
-            for i in 0..length {
-                data.szInfo[i] = info_v[i];
-            }
-        
-            let info_title_v = match title {
-                Some(t) => to_utf16(t),
-                None => vec![]
-            };
-
-            let length = if info_title_v.len() >= 256 { 255 } else { info_title_v.len() };
-            for i in 0..length {
-                data.szInfoTitle[i] = info_title_v[i];
-            }
+            copy_text(text, &mut data.szInfo);
+            copy_text(title.unwrap_or(""), &mut data.szInfoTitle);
 
             Shell_NotifyIconW(NIM_MODIFY, &mut data);
         }
@@ -256,6 +240,20 @@ impl Drop for TrayNotification {
 
         self.handle.destroy();
     }
+}
+
+/// Copy a text in a fixed size field. Truncate the text if it's too long, but never in the middle of a character.
+fn copy_text(text: &str, field: &mut [WCHAR]) {
+    let mut length = 0;
+    for c in text.chars() {
+        if length + c.len_utf16() >= field.len() {
+            break;
+        }
+
+        length += c.encode_utf16(&mut field[length..]).len();
+    }
+
+    field[length] = 0;
 }
 
 pub struct TrayNotificationBuilder<'a> {
@@ -336,7 +334,6 @@ impl<'a> TrayNotificationBuilder<'a> {
         use winapi::um::shellapi::{NIM_ADD, NIF_ICON, NIF_TIP, NIF_SHOWTIP, NIF_INFO, NOTIFYICONDATAW_u, NOTIFYICON_VERSION_4,
          NIF_REALTIME, NIF_MESSAGE, NIS_HIDDEN, NIF_STATE};
         use winapi::shared::windef::HICON;
-        use winapi::um::winnt::WCHAR;
 
         // Flags
         let version = NOTIFYICON_VERSION_4;
@@ -364,7 +361,7 @@ impl<'a> TrayNotificationBuilder<'a> {
                 Some(handle) => Ok(handle),
                 None => Err(NwgError::control_create("TrayNotification must be window-like control."))
             },
-            None => Err(NwgError::no_parent("Button"))
+            None => Err(NwgError::no_parent("TrayNotification"))
         }?;
 
         let icon = match self.icon {
@@ -384,30 +381,13 @@ impl<'a> TrayNotificationBuilder<'a> {
         
         // Tips or infos
         let mut tip: [WCHAR; 128] = [0; 128];
-        if self.tip.is_some() {
-            let tip_v = to_utf16(self.tip.unwrap());
-            let length = if tip_v.len() >= 128 { 127 } else { tip_v.len() };
-            for i in 0..length {
-                tip[i] = tip_v[i];
-            }
-        }
+        copy_text(self.tip.unwrap_or(""), &mut tip);
 
         let mut info: [WCHAR; 256] = [0; 256];
-        if self.info.is_some() {
-            let info_v = to_utf16(self.info.unwrap());
-            let length = if info_v.len() >= 256 { 255 } else { info_v.len() };
-            for i in 0..length {
-                info[i] = info_v[i];
-            }
-        }
-        
         let mut title: [WCHAR; 64] = [0; 64];
-        if self.info.is_some() && self.info_title.is_some() {
-            let info_title_v = to_utf16(self.info_title.unwrap());
-            let length = if info_title_v.len() >= 256 { 255 } else { info_title_v.len() };
-            for i in 0..length {
-                title[i] = info_title_v[i];
-            }
+        if let Some(text) = self.info {
+            copy_text(text, &mut info);
+            copy_text(self.info_title.unwrap_or(""), &mut title);
         }
 
         // Creation
@@ -433,6 +413,7 @@ impl<'a> TrayNotificationBuilder<'a> {
                 hBalloonIcon: balloon_icon
             };
 
+            // The notification area is not available if the shell is not running (yet)
             Shell_NotifyIconW(NIM_ADD, &mut data);
         }
 
