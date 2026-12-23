@@ -11,6 +11,7 @@ use winapi::um::commctrl::{NMTTDISPINFOW, SUBCLASSPROC};
 use super::base_helper::{CUSTOM_ID_BEGIN, to_utf16};
 use super::window_helper::{NOTICE_MESSAGE, NWG_INIT, NWG_TRAY, NWG_TIMER_TICK, NWG_TIMER_STOP};
 use super::high_dpi;
+use super::panics;
 use super::subclass::{set_window_subclass, get_window_subclass, remove_window_subclass, def_subclass_proc};
 use crate::controls::ControlHandle;
 use crate::{Event, EventData, NwgError};
@@ -507,7 +508,7 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
 
     let user_callback: Rc<Callback> = borrow_callback(data);
     let callback = |event: Event, data: EventData, handle: ControlHandle| {
-        user_callback(event, data, handle);
+        panics::guard(|| user_callback(event, data, handle));
     };
 
     let base_handle = ControlHandle::Hwnd(hwnd);
@@ -682,7 +683,7 @@ unsafe extern "system" fn process_raw_events(hwnd: HWND, msg: UINT, w: WPARAM, l
     use winapi::um::winuser::WM_NCDESTROY;
 
     let callback: Rc<RawCallback> = borrow_callback(data);
-    let result = callback(hwnd, msg, w, l);
+    let result = panics::guard(|| callback(hwnd, msg, w, l)).unwrap_or(None);
 
     if msg == WM_NCDESTROY {
         // Last message of the window

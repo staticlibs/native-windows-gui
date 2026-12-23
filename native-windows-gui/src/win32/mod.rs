@@ -3,6 +3,7 @@ pub(crate) mod window_helper;
 pub(crate) mod resources_helper;
 pub(crate) mod window;
 pub(crate) mod subclass;
+pub(crate) mod panics;
 pub(crate) mod message_box;
 pub(crate) mod high_dpi;
 pub(crate) mod monitor;
@@ -35,24 +36,37 @@ use std::{fs, mem, ptr};
 use crate::errors::NwgError;
 
 
-use winapi::um::winuser::{IsDialogMessageW, GetAncestor, TranslateMessage, DispatchMessageW, GA_ROOT};
+use winapi::um::winuser::{MSG, IsDialogMessageW, GetAncestor, TranslateMessage, DispatchMessageW, GA_ROOT};
+
+unsafe fn dispatch_message(msg: &mut MSG) {
+    if IsDialogMessageW(GetAncestor(msg.hwnd, GA_ROOT), msg) == 0 {
+        TranslateMessage(msg);
+        DispatchMessageW(msg);
+    }
+
+    panics::resume();
+}
 
 /**
     Dispatch system events in the current thread. This method will pause the thread until there are events to process.
+
+    If an event callback panics, the panic continues from this function, so the application can unwind normally.
 */
 pub fn dispatch_thread_events() {
-    use winapi::um::winuser::MSG;
     use winapi::um::winuser::GetMessageW;
+
+    let _loop = panics::LoopGuard::enter();
 
     unsafe {
         let mut msg: MSG = mem::zeroed();
-        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) != 0 {
-            if IsDialogMessageW(GetAncestor(msg.hwnd, GA_ROOT), &mut msg) == 0 {
-                TranslateMessage(&msg); 
-                DispatchMessageW(&msg); 
-            }
+
+        // GetMessageW returns -1 on errors
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            dispatch_message(&mut msg);
         }
     }
+
+    panics::resume();
 }
 
 
@@ -63,18 +77,16 @@ pub fn dispatch_thread_events() {
 pub fn dispatch_thread_events_with_callback<F>(mut cb: F) 
     where F: FnMut() -> () + 'static
 {
-    use winapi::um::winuser::MSG;
     use winapi::um::winuser::{PeekMessageW, PM_REMOVE, WM_QUIT};
+
+    let _loop = panics::LoopGuard::enter();
 
     unsafe {
         let mut msg: MSG = mem::zeroed();
         while msg.message != WM_QUIT {
             let has_message = PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0;
             if has_message {
-                if IsDialogMessageW(GetAncestor(msg.hwnd, GA_ROOT), &mut msg) == 0 {
-                    TranslateMessage(&msg); 
-                    DispatchMessageW(&msg); 
-                }
+                dispatch_message(&mut msg);
             }
 
             cb();
