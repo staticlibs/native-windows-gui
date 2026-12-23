@@ -217,7 +217,7 @@ impl<'a> IconBuilder<'a> {
             *b = Icon { handle, owned: true };
         } else if let Some(src) = self.source_system {
             let handle = unsafe { rh::build_oem_image(OemImage::Icon(src), self.size)? };
-            *b = Icon { handle, owned: true };
+            *b = Icon { handle, owned: false }; // Shared by the system, must not be destroyed
         } else if let Some(src) = self.source_bin {
             let handle = unsafe { rh::icon_from_memory(src, self.strict, self.size)? };
             *b = Icon { handle, owned: true };

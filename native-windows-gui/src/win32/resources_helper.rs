@@ -220,10 +220,10 @@ pub unsafe fn build_oem_image(
 
 /** 
     Create a bitmap from memory. Only supports bitmap. Enable the `image-decoder` to load more image type from memory
-    The memory must contain the whole file (including the bitmap header).
+    The memory must contain the whole file (including the bitmap header). The image is not resized.
 */
 #[cfg(not(feature="image-decoder"))]
-pub unsafe fn bitmap_from_memory(source: &[u8]) -> Result<HANDLE, NwgError> {
+pub unsafe fn bitmap_from_memory(source: &[u8], _size: Option<(u32, u32)>) -> Result<HANDLE, NwgError> {
     use winapi::um::wingdi::{CreateCompatibleBitmap, DeleteObject, SetDIBits, BITMAPFILEHEADER, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, BI_RGB};
     use winapi::um::winuser::{GetDC, ReleaseDC};
 
@@ -284,8 +284,8 @@ pub unsafe fn bitmap_from_memory(source: &[u8]) -> Result<HANDLE, NwgError> {
     The memory must contain the whole file (including the file header).
 */
 #[cfg(feature="image-decoder")]
-pub unsafe fn bitmap_from_memory(src: &[u8]) -> Result<HANDLE, NwgError> {
-    build_image_decoder_from_memory(src, None)
+pub unsafe fn bitmap_from_memory(src: &[u8], size: Option<(u32, u32)>) -> Result<HANDLE, NwgError> {
+    build_image_decoder_from_memory(src, size)
 }
 
 #[cfg(feature="image-decoder")]

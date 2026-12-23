@@ -174,7 +174,7 @@ impl<'a> CursorBuilder<'a> {
             *b = Cursor { handle, owned: true };
         } else if let Some(src) = self.source_system {
             let handle = unsafe { rh::build_oem_image(OemImage::Cursor(src), self.size)? };
-            *b = Cursor { handle, owned: true };
+            *b = Cursor { handle, owned: false }; // Shared by the system, must not be destroyed
         } else {
             #[cfg(feature = "embed-resource")]
             fn build_embed(builder: CursorBuilder) -> Result<Cursor, NwgError> {
