@@ -69,9 +69,8 @@ impl Locale {
 
     /// Return the current user locale
     pub fn user() -> Locale {
-        let mut name_buffer: Vec<u16> = Vec::with_capacity(LOCALE_NAME_MAX_LENGTH);
+        let mut name_buffer: Vec<u16> = vec![0; LOCALE_NAME_MAX_LENGTH];
         unsafe {
-            name_buffer.set_len(LOCALE_NAME_MAX_LENGTH);
             GetUserDefaultLocaleName(name_buffer.as_mut_ptr(), LOCALE_NAME_MAX_LENGTH as i32);
         }
 
@@ -83,9 +82,8 @@ impl Locale {
 
     /// Return the current system locale
     pub fn system() -> Locale {
-        let mut name_buffer: Vec<u16> = Vec::with_capacity(LOCALE_NAME_MAX_LENGTH);
+        let mut name_buffer: Vec<u16> = vec![0; LOCALE_NAME_MAX_LENGTH];
         unsafe {
-            name_buffer.set_len(LOCALE_NAME_MAX_LENGTH);
             GetSystemDefaultLocaleName(name_buffer.as_mut_ptr(), LOCALE_NAME_MAX_LENGTH as i32);
         }
 
@@ -112,7 +110,7 @@ impl Locale {
 
     /// Display name in native locale language, eg "Deutsch (Deutschland)
     pub fn native_display_name(&self) -> String {
-        self.get_locale_info_string(0x00000072)
+        self.get_locale_info_string(0x00000073)
     }
 
     /// Localized name of country/region, eg "Germany" in UI language
@@ -231,13 +229,9 @@ impl Locale {
         }
     }
 
-    /// Returns the negative positive currency mode. See NegativeCurrency
+    /// Returns the negative currency mode. See NegativeCurrency
     pub fn negative_currency_mode(&self) -> NegativeCurrency {
-        let id = self.get_locale_info_int(0x00001009) as u32;
-        match id <= 15 {
-            true => unsafe { mem::transmute(id) },
-            false => NegativeCurrency::Mode1
-        }
+        NegativeCurrency::from_id(self.get_locale_info_int(0x0000001C))
     }
 
     /// Returns the short date format string, eg "MM/dd/yyyy"
@@ -267,20 +261,12 @@ impl Locale {
 
     /// Returns the type of calendar. Ex: Calendar::Gregorian
     pub fn calendar(&self) -> Calendar {
-        let id = self.get_locale_info_int(0x00001009) as u32;
-        match id <= 23 {
-            true => unsafe { mem::transmute(id) },
-            false => Calendar::Gregorian
-        }
+        Calendar::from_id(self.get_locale_info_int(0x00001009))
     }
 
     /// Returns the type of calendar with a bit more precision. Ex: Calendar::GregorianUs
     pub fn calendar2(&self) -> Calendar {
-        let id = self.get_locale_info_int(0x0000100B) as u32;
-        match id <= 23 {
-            true => unsafe { mem::transmute(id) },
-            false => Calendar::Gregorian
-        }
+        Calendar::from_id(self.get_locale_info_int(0x0000100B))
     }
 
     /// Returns the first day of week specifier, 0-6, 0=Monday, 6=Sunday
@@ -421,9 +407,7 @@ impl Locale {
     fn get_locale_info_string(&self, info: LCTYPE) -> String {
         unsafe {
             let buffer_size = GetLocaleInfoEx(self.name_buffer.as_ptr(), info, ptr::null_mut(), 0) as usize;
-            let mut buffer: Vec<u16> = Vec::with_capacity(buffer_size);
-            buffer.set_len(buffer_size);
-
+            let mut buffer: Vec<u16> = vec![0; buffer_size];
             GetLocaleInfoEx(self.name_buffer.as_ptr(), info, buffer.as_mut_ptr(), buffer_size as i32);
 
             from_utf16(&buffer)
@@ -435,10 +419,11 @@ impl Locale {
         let return_number = 0x20000000;
 
         unsafe {
+            // The size of the buffer is in characters
             let out_ptr = &mut out as *mut i32 as *mut u16;
-            GetLocaleInfoEx(self.name_buffer.as_ptr(), info | return_number, out_ptr, mem::size_of::<i32>() as i32);
+            let out_size = mem::size_of::<i32>() / mem::size_of::<u16>();
+            GetLocaleInfoEx(self.name_buffer.as_ptr(), info | return_number, out_ptr, out_size as i32);
         }
-        
 
         out
     }
