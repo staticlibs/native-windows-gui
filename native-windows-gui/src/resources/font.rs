@@ -189,7 +189,7 @@ impl Font {
     /// Probably pretty slow, so cache the value if possible
     pub fn families() -> Vec<String> {
         use winapi::um::wingdi::{LOGFONTW, TEXTMETRICW, DEFAULT_CHARSET, EnumFontFamiliesExW};
-        use winapi::um::winuser::GetDC;
+        use winapi::um::winuser::{GetDC, ReleaseDC};
         use winapi::shared::minwindef::{DWORD, LPARAM};
         use std::mem;
         
@@ -214,6 +214,8 @@ impl Font {
             font.lfCharSet = DEFAULT_CHARSET as u8;
 
             EnumFontFamiliesExW(hdc, &mut font, Some(callback), (&mut families as *mut Vec<String>) as _, 0);
+
+            ReleaseDC(ptr::null_mut(), hdc);
         }
 
         families.shrink_to_fit();
