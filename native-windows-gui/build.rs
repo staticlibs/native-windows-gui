@@ -1,6 +1,8 @@
-extern crate build;
 fn main() {
-    if cfg!(feature = "file-dialog") {
-        build::link("shell32", true);
+    // `SHCreateItemFromParsingName` is not declared by winapi
+    if std::env::var_os("CARGO_FEATURE_FILE_DIALOG").is_some() {
+        println!("cargo:rustc-link-lib=dylib=shell32");
     }
+
+    println!("cargo:rerun-if-changed=build.rs");
 }

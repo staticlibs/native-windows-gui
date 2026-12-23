@@ -33,8 +33,13 @@ raw-window-handle = { version = "0.3.3", optional = true }
 [dev-dependencies]
 native-windows-derive = { path = "../native-windows-derive/" }
 
-[build-dependencies]
-winapi-build = "0.1.1"
+[[test]]
+name = "behavior"
+required-features = ["all"]
+
+[[test]]
+name = "leaks"
+required-features = ["all"]
 
 [features]
 default = [ "all" ]
