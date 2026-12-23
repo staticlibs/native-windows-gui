@@ -380,19 +380,11 @@ pub unsafe fn get_window_enabled(handle: HWND) -> bool {
 }
 
 pub unsafe fn set_window_enabled(handle: HWND, enabled: bool) {
-    use winapi::um::winuser::{GWL_STYLE, WS_DISABLED};
-    use winapi::um::winuser::{UpdateWindow, InvalidateRect};
+    use winapi::um::winuser::EnableWindow;
 
-    let old_style = get_window_long(handle, GWL_STYLE) as usize;
-    if enabled {
-        set_window_long(handle, GWL_STYLE, old_style&(!WS_DISABLED as usize) );
-    } else {
-        set_window_long(handle, GWL_STYLE, old_style|(WS_DISABLED as usize));
-    }
-
-    // Tell the control to redraw itself to show the new style.
-    InvalidateRect(handle, ptr::null(), 1);
-    UpdateWindow(handle);
+    // Do not change the `WS_DISABLED` style directly: controls redraw themselves on `WM_ENABLE`, and a disabled window must
+    // not keep the keyboard focus.
+    EnableWindow(handle, enabled as _);
 }
 
 pub unsafe fn get_window_class_name(handle: HWND) -> String {

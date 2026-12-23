@@ -9,7 +9,7 @@ use winapi::shared::basetsd::{DWORD_PTR, UINT_PTR};
 use winapi::um::winuser::{WNDPROC, NMHDR, IDCANCEL, IDOK};
 use winapi::um::commctrl::{NMTTDISPINFOW, SUBCLASSPROC};
 use super::base_helper::{CUSTOM_ID_BEGIN, to_utf16};
-use super::window_helper::{get_window_class_name, NOTICE_MESSAGE, NWG_INIT, NWG_TRAY, NWG_TIMER_TICK, NWG_TIMER_STOP};
+use super::window_helper::{get_window_class_name, get_window_long, NOTICE_MESSAGE, NWG_INIT, NWG_TRAY, NWG_TIMER_TICK, NWG_TIMER_STOP};
 use super::high_dpi;
 use super::panics;
 use super::subclass::{set_window_subclass, get_window_subclass, remove_window_subclass, def_subclass_proc};
@@ -462,10 +462,13 @@ pub(crate) fn create_message_window() -> Result<ControlHandle, NwgError> {
 
 /**
     A blank system procedure used when creating new window class. Actual system event handling is done in the subclass procedure `process_events`.
+
+    It also does what dialogs do in Windows: a window that is activated again gives the focus back to the control that had it.
 */
 unsafe extern "system" fn blank_window_proc(hwnd: HWND, msg: UINT, w: WPARAM, l: LPARAM) -> LRESULT {
-    use winapi::um::winuser::{WM_CREATE, WM_CLOSE, SW_HIDE};
+    use winapi::um::winuser::{WM_CREATE, WM_CLOSE, WM_ACTIVATE, WM_CANCELMODE, WM_SETFOCUS, WM_NCDESTROY, WA_INACTIVE, SW_HIDE};
     use winapi::um::winuser::{DefWindowProcW, PostMessageW, ShowWindow};
+    use winapi::shared::minwindef::LOWORD;
 
     let handled = match msg {
         WM_CREATE => {
@@ -476,6 +479,20 @@ unsafe extern "system" fn blank_window_proc(hwnd: HWND, msg: UINT, w: WPARAM, l:
             ShowWindow(hwnd, SW_HIDE);
             true
         },
+        WM_ACTIVATE if LOWORD(w as u32) == WA_INACTIVE => {
+            save_focus(hwnd);
+            false
+        },
+        WM_CANCELMODE => {
+            // The window is being disabled: this takes the focus away before the window is deactivated
+            save_focus(hwnd);
+            false
+        },
+        WM_SETFOCUS => restore_focus(hwnd),
+        WM_NCDESTROY => {
+            forget_focus(hwnd);
+            false
+        },
         _ => false
     };
 
@@ -484,6 +501,48 @@ unsafe extern "system" fn blank_window_proc(hwnd: HWND, msg: UINT, w: WPARAM, l:
     } else {
         DefWindowProcW(hwnd, msg, w, l)
     }
+}
+
+/// Window property with the last focused control
+const FOCUS_PROPERTY: &'static str = "NWG_FOCUS";
+
+unsafe fn save_focus(hwnd: HWND) {
+    use winapi::um::winuser::{GetFocus, IsChild, SetPropW};
+
+    let focus = GetFocus();
+    if focus == hwnd {
+        forget_focus(hwnd);
+    } else if IsChild(hwnd, focus) != 0 {
+        SetPropW(hwnd, to_utf16(FOCUS_PROPERTY).as_ptr(), focus as _);
+    }
+}
+
+unsafe fn restore_focus(hwnd: HWND) -> bool {
+    use winapi::um::winuser::{GetParent, GetPropW, IsChild, SetFocus, GWL_STYLE, WS_DISABLED, WS_VISIBLE};
+
+    // The control may have been destroyed or moved to another window since
+    let focus = GetPropW(hwnd, to_utf16(FOCUS_PROPERTY).as_ptr()) as HWND;
+    if focus.is_null() || IsChild(hwnd, focus) == 0 {
+        return false;
+    }
+
+    // `IsWindowVisible` also depends on the window, which may not be shown yet
+    let mut control = focus;
+    while control != hwnd && !control.is_null() {
+        if get_window_long(control, GWL_STYLE) as u32 & (WS_DISABLED | WS_VISIBLE) != WS_VISIBLE {
+            return false;
+        }
+
+        control = GetParent(control);
+    }
+
+    SetFocus(focus);
+    true
+}
+
+unsafe fn forget_focus(hwnd: HWND) {
+    use winapi::um::winuser::RemovePropW;
+    RemovePropW(hwnd, to_utf16(FOCUS_PROPERTY).as_ptr());
 }
 
 /**
