@@ -108,6 +108,14 @@ struct PixelBitmap {
     bitmap: *mut ID2D1Bitmap
 }
 
+impl Drop for PixelBitmap {
+    fn drop(&mut self) {
+        if !self.bitmap.is_null() {
+            unsafe { (&*self.bitmap).Release(); }
+        }
+    }
+}
+
 struct Target {
     render_target: *mut ID2D1HwndRenderTarget,
     brushes: HashMap<Color, *mut ID2D1SolidColorBrush>,
@@ -248,7 +256,7 @@ impl PlottersBackend {
 
             // Writes the pixel bitmap if needed
             if target.write_pixels {
-                if let Some(bitmap) = target.pixel_bitmap.as_ref() {
+                if let Some(bitmap) = target.pixel_bitmap.as_ref().filter(|b| !b.bitmap.is_null()) {
                     let (width, height) = bitmap.size;
 
                     let copy_rect = D2D1_RECT_U {
