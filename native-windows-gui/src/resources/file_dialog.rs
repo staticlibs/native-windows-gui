@@ -3,7 +3,7 @@ use crate::win32::resources_helper as rh;
 
 use crate::win32::base_helper::to_utf16;
 use crate::{ControlHandle, NwgError};
-use std::{fmt, ptr, mem, ffi::OsString};
+use std::{fmt, ptr, ffi::OsString};
 
 
 /**
@@ -41,13 +41,27 @@ pub enum FileDialogAction {
                 .build(dialog);
         }
     ```
+
+    A dialog can be created in any thread, `nwg::init` is not needed. It must be used and dropped in the same thread.
 */
 pub struct FileDialog {
     handle: *mut IFileDialog,
-    action: FileDialogAction
+    action: FileDialogAction,
+
+    /// `true` if the dialog initialized COM and must undo it
+    com: bool
 }
 
+const NOT_BOUND: &'static str = "FileDialog is not yet bound to a winapi object";
+
 impl FileDialog {
+
+    fn dialog(&self) -> Result<&mut IFileDialog, NwgError> {
+        match self.handle.is_null() {
+            true => Err(NwgError::file_dialog(NOT_BOUND)),
+            false => Ok(unsafe { &mut *self.handle })
+        }
+    }
 
     pub fn builder() -> FileDialogBuilder {
         FileDialogBuilder {
@@ -70,7 +84,7 @@ impl FileDialog {
     
         It's important to note that `run` blocks the current thread until the user as chosen a file (similar to `dispatch_thread_events`)
 
-        The parent argument must be a window control otherwise the method will panic.
+        The parent argument must be a window control otherwise the method will panic. It also panics if the dialog was not built.
     */
     pub fn run<C: Into<ControlHandle>>(&self, parent: Option<C>) -> bool { 
         use winapi::shared::winerror::S_OK;
@@ -80,7 +94,7 @@ impl FileDialog {
             None => ptr::null_mut()
         };
 
-        unsafe { (&mut *self.handle).Show(parent_handle) == S_OK }
+        unsafe { self.dialog().expect(NOT_BOUND).Show(parent_handle) == S_OK }
     }
 
     /**
@@ -98,7 +112,7 @@ impl FileDialog {
         }
 
         unsafe {
-            rh::filedialog_get_item(&mut *self.handle)
+            rh::filedialog_get_item(self.dialog()?)
         }
     }
 
@@ -115,7 +129,7 @@ impl FileDialog {
         }
 
         unsafe {
-            rh::filedialog_get_items(&mut *(self.handle as *mut IFileOpenDialog))
+            rh::filedialog_get_items(&mut *(self.dialog()? as *mut IFileDialog as *mut IFileOpenDialog))
         }
     }
 
@@ -123,10 +137,8 @@ impl FileDialog {
     pub fn multiselect(&self) -> bool {
         use winapi::um::shobjidl::FOS_ALLOWMULTISELECT;
 
-        unsafe {
-            let flags = rh::file_dialog_options(&mut *self.handle).unwrap_or(0);
-            flags & FOS_ALLOWMULTISELECT == FOS_ALLOWMULTISELECT
-        }
+        let flags = self.dialog().and_then(|d| unsafe { rh::file_dialog_options(d) }).unwrap_or(0);
+        flags & FOS_ALLOWMULTISELECT == FOS_ALLOWMULTISELECT
     }
 
     /**
@@ -142,11 +154,7 @@ impl FileDialog {
             return Err(NwgError::file_dialog("Cannot set multiselect flag for a save file dialog"));
         }
 
-        let result = unsafe{ rh::toggle_dialog_flags(&mut *self.handle, FOS_ALLOWMULTISELECT, multiselect) };
-        match result {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e)
-        }
+        unsafe { rh::toggle_dialog_flags(self.dialog()?, FOS_ALLOWMULTISELECT, multiselect) }
     }
 
     /**
@@ -157,10 +165,7 @@ impl FileDialog {
         • if the folder do not exists  
     */
     pub fn set_default_folder<'a>(&self, folder: &'a str) -> Result<(), NwgError> {
-        unsafe{ 
-            let handle = &mut *self.handle;
-            rh::file_dialog_set_default_folder(handle, &folder) 
-        }
+        unsafe { rh::file_dialog_set_default_folder(self.dialog()?, folder) }
     }
 
     /**
@@ -171,27 +176,20 @@ impl FileDialog {
         Where the fist part is the "human name" and the second part is a filter for the system.
     */
     pub fn set_filters<'a>(&self, filters: &'a str) -> Result<(), NwgError> {
-        unsafe{ 
-            let handle = &mut *self.handle;
-            rh::file_dialog_set_filters(handle, &filters) 
-        }
+        unsafe { rh::file_dialog_set_filters(self.dialog()?, filters) }
     }
 
     /// Change the dialog title
     pub fn set_title<'a>(&self, title: &'a str) {
         unsafe {
             let title = to_utf16(title);
-            let handle = &mut *self.handle;
-            handle.SetTitle(title.as_ptr());
+            self.dialog().expect(NOT_BOUND).SetTitle(title.as_ptr());
         }
     }
 
     /// Instructs the dialog to clear all persisted state information (such as the last folder visited).
     pub fn clear_client_data(&self) { 
-        unsafe{
-            let handle =  &mut *self.handle;
-            handle.ClearClientData();
-        }
+        unsafe { self.dialog().expect(NOT_BOUND).ClearClientData(); }
     }
 
 }
@@ -209,7 +207,24 @@ impl Default for FileDialog {
     fn default() -> FileDialog {
         FileDialog {
             handle: ptr::null_mut(),
-            action: FileDialogAction::Open
+            action: FileDialogAction::Open,
+            com: false
+        }
+    }
+}
+
+impl Drop for FileDialog {
+    fn drop(&mut self) {
+        use winapi::um::combaseapi::CoUninitialize;
+
+        unsafe {
+            if !self.handle.is_null() {
+                (&mut *self.handle).Release();
+            }
+
+            if self.com {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -261,17 +276,19 @@ impl FileDialogBuilder {
     }
 
     pub fn build(self, out: &mut FileDialog) -> Result<(), NwgError> {
-        unsafe {
-            out.handle = rh::create_file_dialog(
-                self.action,
-                self.multiselect,
-                self.default_folder,
-                self.filters
-            )?;
-        }
+        // If the creation fails, dropping this value undoes the initialization
+        let mut dialog = FileDialog {
+            handle: ptr::null_mut(),
+            action: self.action,
+            com: rh::init_com()?
+        };
 
-        out.action = self.action;
-        
+        dialog.handle = unsafe {
+            rh::create_file_dialog(self.action, self.multiselect, self.default_folder, self.filters)?
+        };
+
+        *out = dialog;
+
         if let Some(title) = self.title {
             out.set_title(&title);
         }

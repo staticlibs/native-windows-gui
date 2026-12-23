@@ -337,6 +337,30 @@ pub unsafe fn icon_from_memory(_src: &[u8], _strict: bool, _size: Option<(u32, u
 // File dialog low level methods
 //
 
+/// Convert a HRESULT to an error that includes its code
+#[cfg(feature = "file-dialog")]
+fn com_result(code: winapi::shared::ntdef::HRESULT, message: &str) -> Result<(), NwgError> {
+    match code >= 0 {
+        true => Ok(()),
+        false => Err(NwgError::file_dialog(format!("{} (0x{:08X})", message, code)))
+    }
+}
+
+/// Initialize COM on the current thread. Returns `true` if the caller must call `CoUninitialize`.
+///
+/// If the thread already uses the multithreaded apartment, COM is usable as it is.
+#[cfg(feature = "file-dialog")]
+pub fn init_com() -> Result<bool, NwgError> {
+    use winapi::um::combaseapi::CoInitializeEx;
+    use winapi::um::objbase::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    use winapi::shared::winerror::RPC_E_CHANGED_MODE;
+
+    match unsafe { CoInitializeEx(ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) } {
+        RPC_E_CHANGED_MODE => Ok(false),
+        code => com_result(code, "Failed to initialize COM").map(|_| true)
+    }
+}
+
 #[cfg(feature = "file-dialog")]
 pub unsafe fn create_file_dialog<'a, 'b>(
     action: FileDialogAction,
@@ -348,7 +372,7 @@ pub unsafe fn create_file_dialog<'a, 'b>(
     use winapi::um::shobjidl_core::{CLSID_FileSaveDialog, CLSID_FileOpenDialog};
     use winapi::um::shobjidl::{FOS_PICKFOLDERS, FOS_ALLOWMULTISELECT, FOS_FORCEFILESYSTEM};
     use winapi::um::combaseapi::CoCreateInstance;
-    use winapi::shared::{wtypesbase::CLSCTX_INPROC_SERVER, winerror::S_OK};
+    use winapi::shared::wtypesbase::CLSCTX_INPROC_SERVER;
     use winapi::shared::minwindef::LPVOID;
 
     let (clsid, uuid) = match action {
@@ -357,44 +381,28 @@ pub unsafe fn create_file_dialog<'a, 'b>(
     };
 
     let mut handle: *mut IFileDialog = ptr::null_mut();
-    let r = CoCreateInstance(&clsid, ptr::null_mut(), CLSCTX_INPROC_SERVER, &uuid, &mut handle as *mut _ as *mut LPVOID);
-    if r != S_OK {
-        return Err(NwgError::file_dialog("Filedialog creation failed"));
-    }
+    com_result(
+        CoCreateInstance(&clsid, ptr::null_mut(), CLSCTX_INPROC_SERVER, &uuid, &mut handle as *mut _ as *mut LPVOID),
+        "Filedialog creation failed"
+    )?;
 
     let file_dialog = &mut *handle;
-    let mut flags = 0;
-
-    // Set dialog options
-    if file_dialog.GetOptions(&mut flags) != S_OK {
-        file_dialog.Release(); 
-        return Err(NwgError::file_dialog("Filedialog creation failed"));
-    }
- 
     let use_dir = if action == FileDialogAction::OpenDirectory { FOS_PICKFOLDERS } else { 0 };
     let multiselect = if multiselect { FOS_ALLOWMULTISELECT } else { 0 };
-    if file_dialog.SetOptions(flags | FOS_FORCEFILESYSTEM | use_dir | multiselect) != S_OK {
+
+    let setup = toggle_dialog_flags(file_dialog, FOS_FORCEFILESYSTEM | use_dir | multiselect, true)
+        .and_then(|_| match default_folder {
+            Some(f) => file_dialog_set_default_folder(file_dialog, &f),
+            None => Ok(())
+        })
+        .and_then(|_| match filters {
+            Some(f) => file_dialog_set_filters(file_dialog, &f),
+            None => Ok(())
+        });
+
+    if let Err(e) = setup {
         file_dialog.Release();
-        return Err(NwgError::file_dialog("Filedialog creation failed"));
-    }
-
-    
-    // Set the default folder
-    match &default_folder {
-        &Some(ref f) => match file_dialog_set_default_folder(file_dialog, f) {
-            Ok(_) => (),
-            Err(e) => { file_dialog.Release(); return Err(e); }
-        },
-        &None => ()
-    }
-
-    // Set the default filters
-    match &filters {
-        &Some(ref f) => match file_dialog_set_filters(file_dialog, f) {
-            Ok(_) => (),
-            Err(e) => { println!("set filters"); file_dialog.Release(); return Err(e); }
-        },
-        &None => ()
+        return Err(e);
     }
 
     Ok(handle)
@@ -405,7 +413,7 @@ pub unsafe fn create_file_dialog<'a, 'b>(
 pub unsafe fn file_dialog_set_default_folder<'a>(dialog: &mut IFileDialog, folder_name: &'a str) -> Result<(), NwgError> {
     use winapi::um::shobjidl_core::{SFGAOF};
     use winapi::um::objidl::IBindCtx;
-    use winapi::shared::{winerror::{S_OK, S_FALSE}, guiddef::REFIID, ntdef::{HRESULT, PCWSTR}};
+    use winapi::shared::{guiddef::REFIID, ntdef::{HRESULT, PCWSTR}};
     use winapi::ctypes::c_void;
 
     const SFGAO_FOLDER: u32 = 0x20000000;
@@ -419,33 +427,23 @@ pub unsafe fn file_dialog_set_default_folder<'a>(dialog: &mut IFileDialog, folde
     let mut shellitem: *mut IShellItem = ptr::null_mut();
     let path = to_utf16(&folder_name);
 
-    if SHCreateItemFromParsingName(path.as_ptr(), ptr::null_mut(), &IShellItem::uuidof(), &mut shellitem as *mut _ as *mut *mut c_void) != S_OK {
-        return Err(NwgError::file_dialog("Failed to set default folder"));
-    }
+    com_result(
+        SHCreateItemFromParsingName(path.as_ptr(), ptr::null_mut(), &IShellItem::uuidof(), &mut shellitem as *mut _ as *mut *mut c_void),
+        "Failed to find the default folder"
+    )?;
 
     let shellitem = &mut *shellitem;
     let mut file_properties: SFGAOF = 0;
-    
-    let results = shellitem.GetAttributes(SFGAO_FOLDER, &mut file_properties);
+    let is_folder = shellitem.GetAttributes(SFGAO_FOLDER, &mut file_properties) >= 0 && file_properties & SFGAO_FOLDER == SFGAO_FOLDER;
 
-    if results != S_OK && results != S_FALSE {
-        shellitem.Release();
-        return Err(NwgError::file_dialog("Failed to set default folder"));
-    }
-
-    if file_properties & SFGAO_FOLDER != SFGAO_FOLDER {
-        shellitem.Release();
-        return Err(NwgError::file_dialog("Failed to set default folder"));
-    }
-
-    if dialog.SetDefaultFolder(shellitem) != S_OK {
-        shellitem.Release();
-        return Err(NwgError::file_dialog("Failed to set default folder"));
-    }
+    let result = match is_folder {
+        true => com_result(dialog.SetDefaultFolder(shellitem), "Failed to set default folder"),
+        false => Err(NwgError::file_dialog(format!("The default folder is not a folder: {:?}", folder_name)))
+    };
 
     shellitem.Release();
 
-    Ok(())
+    result
 }
 
 
@@ -453,46 +451,36 @@ pub unsafe fn file_dialog_set_default_folder<'a>(dialog: &mut IFileDialog, folde
 pub unsafe fn file_dialog_set_filters<'a>(dialog: &mut IFileDialog, filters: &'a str) -> Result<(), NwgError> {
     use winapi::shared::minwindef::UINT;
     use winapi::um::shtypes::COMDLG_FILTERSPEC;
-    use winapi::shared::winerror::S_OK;
 
     let mut raw_filters: Vec<COMDLG_FILTERSPEC> = Vec::with_capacity(3);
     let mut keep_alive: Vec<(Vec<u16>, Vec<u16>)> = Vec::with_capacity(3);
 
     for f in filters.split('|') {
-        let end = f.rfind('(');
-        if end.is_none() {
-            let err = format!("Bad extension filter format: {:?}", filters);
-            return Err(NwgError::file_dialog(&err));
-        }
+        let f = f.trim_end();
+        let (name, filter) = match f.rfind('(') {
+            Some(begin) if f.ends_with(')') => (to_utf16(&f[..begin]), to_utf16(&f[begin+1..f.len()-1])),
+            _ => {
+                return Err(NwgError::file_dialog(format!("Bad extension filter format: {:?}", filters)));
+            }
+        };
 
-        let (_name, _filter) = f.split_at(end.unwrap());
-        let (name, filter) = (to_utf16(_name), to_utf16(&_filter[1.._filter.len()-1]));
-        
         raw_filters.push(COMDLG_FILTERSPEC{ pszName: name.as_ptr(), pszSpec: filter.as_ptr() });
         keep_alive.push( (name, filter) );
     }
 
-    let filters_count = raw_filters.len() as UINT;
-    if dialog.SetFileTypes(filters_count, raw_filters.as_ptr()) == S_OK {
-        Ok(())
-    } else {
-        let err = format!("Failed to set the filters using {:?}", filters);
-        return Err(NwgError::file_dialog(&err));
-    }
+    com_result(
+        dialog.SetFileTypes(raw_filters.len() as UINT, raw_filters.as_ptr()),
+        &format!("Failed to set the filters using {:?}", filters)
+    )
 }
 
 #[cfg(feature = "file-dialog")]
 pub unsafe fn filedialog_get_item(dialog: &mut IFileDialog) -> Result<OsString, NwgError> {
-    use winapi::shared::winerror::S_OK;
-    
-    let mut _item: *mut IShellItem = ptr::null_mut();
+    let mut item: *mut IShellItem = ptr::null_mut();
+    com_result(dialog.GetResult(&mut item), "Failed to get dialog item")?;
 
-    if dialog.GetResult(&mut _item) != S_OK {
-        return Err(NwgError::file_dialog("Failed to get dialog item"));
-    }
-
-    let text = get_ishellitem_path(&mut *_item);
-    (&mut *_item).Release();
+    let text = get_ishellitem_path(&mut *item);
+    (&mut *item).Release();
 
     text
 }
@@ -500,26 +488,28 @@ pub unsafe fn filedialog_get_item(dialog: &mut IFileDialog) -> Result<OsString, 
 #[cfg(feature = "file-dialog")]
 pub unsafe fn filedialog_get_items(dialog: &mut IFileOpenDialog) -> Result<Vec<OsString>, NwgError> {
     use winapi::um::shobjidl::IShellItemArray;
-    use winapi::shared::{winerror::S_OK, minwindef::DWORD};
-    
-    let mut _item: *mut IShellItem = ptr::null_mut();
-    let mut _items: *mut IShellItemArray = ptr::null_mut();
+    use winapi::shared::minwindef::DWORD;
 
-    if dialog.GetResults(&mut _items as *mut _) != S_OK {
-        return Err(NwgError::file_dialog("Failed to get dialog items"));
-    }
+    let mut items: *mut IShellItemArray = ptr::null_mut();
+    com_result(dialog.GetResults(&mut items), "Failed to get dialog items")?;
 
-    let items = &mut *_items;
+    let items = &mut *items;
     let mut count: DWORD = 0;
     items.GetCount(&mut count);
     
     let mut item_names: Vec<OsString> = Vec::with_capacity(count as usize);
     for i in 0..count {
-        items.GetItemAt(i, &mut _item);
-        match get_ishellitem_path(&mut *_item) {
-            Ok(s) => item_names.push(s),
-            Err(_) => {}
+        let mut item: *mut IShellItem = ptr::null_mut();
+        if items.GetItemAt(i, &mut item) < 0 || item.is_null() {
+            continue;
         }
+
+        // Items without a path (ex: devices) are skipped
+        if let Ok(path) = get_ishellitem_path(&mut *item) {
+            item_names.push(path);
+        }
+
+        (&mut *item).Release();
     }
 
     items.Release();
@@ -530,15 +520,13 @@ pub unsafe fn filedialog_get_items(dialog: &mut IFileOpenDialog) -> Result<Vec<O
 #[cfg(feature = "file-dialog")]
 unsafe fn get_ishellitem_path(item: &mut IShellItem) -> Result<OsString, NwgError> {
     use winapi::um::shobjidl_core::SIGDN_FILESYSPATH;
-    use winapi::shared::{ntdef::PWSTR, winerror::S_OK};
+    use winapi::shared::ntdef::PWSTR;
     use winapi::shared::minwindef::LPVOID;
     use winapi::um::combaseapi::CoTaskMemFree;
     use super::base_helper::os_string_from_wide_ptr;
 
     let mut item_path: PWSTR = ptr::null_mut();
-    if item.GetDisplayName(SIGDN_FILESYSPATH, &mut item_path) != S_OK {
-        return Err(NwgError::file_dialog("Failed to get file name"));
-    }
+    com_result(item.GetDisplayName(SIGDN_FILESYSPATH, &mut item_path), "Failed to get file name")?;
 
     let text = os_string_from_wide_ptr(item_path, None);
 
@@ -549,29 +537,19 @@ unsafe fn get_ishellitem_path(item: &mut IShellItem) -> Result<OsString, NwgErro
 
 #[cfg(feature = "file-dialog")]
 pub unsafe fn file_dialog_options(dialog: &mut IFileDialog) -> Result<u32, NwgError> {
-    use winapi::shared::winerror::S_OK;
-
     let mut flags = 0;
-    if dialog.GetOptions(&mut flags) != S_OK {
-        return Err(NwgError::file_dialog("Failed to get the file dialog options"));
-    }
+    com_result(dialog.GetOptions(&mut flags), "Failed to get the file dialog options")?;
 
     Ok(flags)
 }
 
 #[cfg(feature = "file-dialog")]
 pub unsafe fn toggle_dialog_flags(dialog: &mut IFileDialog, flag: u32, enabled: bool) -> Result<(), NwgError> {
-    use winapi::shared::winerror::S_OK;
-    
     let mut flags = file_dialog_options(dialog)?;
     flags = match enabled {
         true => flags | flag,
         false => flags & (!flag)
     };
 
-    if dialog.SetOptions(flags) != S_OK {
-        return Err(NwgError::file_dialog("Failed to set the file dialog options"));
-    } else {
-        Ok(())
-    }
+    com_result(dialog.SetOptions(flags), "Failed to set the file dialog options")
 }
