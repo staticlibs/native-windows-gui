@@ -618,6 +618,10 @@ impl<'a> RichTextBoxBuilder<'a> {
     }
 
     pub fn build(self, out: &mut RichTextBox) -> Result<(), NwgError> {
+        // Not declared by winapi
+        const EM_SETEVENTMASK: u32 = 0x0400 + 69;
+        const ENM_CHANGE: u32 = 1;
+
         let flags = self.flags.map(|f| f.bits()).unwrap_or(out.flags());
 
         let parent = match self.parent {
@@ -637,6 +641,9 @@ impl<'a> RichTextBoxBuilder<'a> {
             .text(self.text)
             .parent(Some(parent))
             .build()?;
+
+        // Unlike the other text controls, rich edits only report changes on demand
+        wh::send_message(out.handle.hwnd().unwrap(), EM_SETEVENTMASK, 0, ENM_CHANGE as _);
 
         if self.limit > 0 {
             out.set_limit(self.limit);

@@ -636,7 +636,7 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
 
             match &class_name as &str {
                 "Button" => callback(button_commands(message), NO_DATA, handle),
-                "Edit" => callback(edit_commands(message), NO_DATA, handle),
+                "Edit" | "RICHEDIT50W" => callback(edit_commands(message), NO_DATA, handle),
                 "ComboBox" => callback(combo_commands(message), NO_DATA, handle),
                 "Static" => callback(static_commands(child_handle, message), NO_DATA, handle),
                 "ListBox" => callback(listbox_commands(message), NO_DATA, handle),
