@@ -392,8 +392,10 @@ impl<D: Display+Default> ComboBox<D> {
 
     /// Winapi flags required by the control
     pub fn forced_flags(&self) -> u32 {
-        use winapi::um::winuser::{CBS_DROPDOWNLIST, WS_BORDER, WS_CHILD};
-        CBS_DROPDOWNLIST | WS_CHILD | WS_BORDER
+        use winapi::um::winuser::{CBS_DROPDOWNLIST, WS_BORDER, WS_CHILD, WS_VSCROLL};
+
+        // WS_VSCROLL: a list that does not fit in its maximum height cannot be scrolled with the mouse otherwise
+        CBS_DROPDOWNLIST | WS_CHILD | WS_BORDER | WS_VSCROLL
     }
 
     /// Remove all value displayed in the control without touching the rust collection
