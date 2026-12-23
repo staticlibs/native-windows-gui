@@ -1,12 +1,13 @@
 [package]
 name = "native-windows-gui"
-version = "1.0.12"
+version = "1.1.0"
 authors = ["gdube <gdube.475@gmail.com>"]
 edition = "2018"
+rust-version = "1.70"
 
 description = "A rust library to develop native GUI applications on the desktop for Microsoft Windows. Native-windows-gui wraps the native win32 window controls in a rustic API"
 
-repository = "https://github.com/gabdube/native-windows-gui"
+repository = "https://github.com/staticlibs/native-windows-gui"
 documentation = "https://gabdube.github.io/native-windows-gui/native-windows-docs/index.html"
 
 license = "MIT"

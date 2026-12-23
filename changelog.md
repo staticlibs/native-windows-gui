@@ -1,3 +1,40 @@
+1.1.0 (fork: https://github.com/staticlibs/native-windows-gui)
+
+Fixes
+* The library builds again from a fresh checkout, and starts in executables without a manifest
+* Event handlers are freed when their window is destroyed, and can be unbound while they are running
+* Layouts can be used by the event handlers of the controls that they move. Fix nested layouts and layouts with high-dpi
+* A panic in an event handler is raised again by `dispatch_thread_events` and does not abort the process
+* `OnKeyEsc` is raised in text boxes, `OnTextInput` in `RichTextBox`
+* Common controls 6 are always loaded by `enable_visual_styles`. `ListView::insert_column` does not hang with the older version
+* Delete fonts, release screen device contexts, file dialogs, images and the bitmap of `Plotters`
+* `FileDialog` works in threads that did not call `init`. Using a dialog that was not built does not read a null pointer
+* `Clipboard` waits for other applications and does not panic if the clipboard is busy
+* Fix `Locale::negative_currency_mode`, `native_display_name`, `calendar2` and undefined behaviour in number values
+* Texts with invalid characters are readable, instead of "Decoding error"
+* Tray notifications with long titles do not panic
+* Windows return the keyboard focus to their last control when they are activated
+* `set_enabled` uses `EnableWindow`, so disabled controls lose the focus
+* Lists of `ComboBox` have a scroll bar
+* System images are not destroyed
+* Fix a crash in `Plotters` when Direct2D is not available
+
+Added
+* `Clipboard::try_open`, `try_set_data_text`, `owner`, `ClipboardData::len`
+* `ListViewExFlags::CHECK_BOXES`, `ListViewFlags::AUTO_ARRANGE`, `ListView::row_checked`, `set_row_checked`, `column_width_at`
+* `Font::from_handle`, `RawResource::as_slice`
+* `FlexboxLayoutChild` is public
+
+Changed
+* `Font` owns its system font and has a private field: use `Font::from_handle` to wrap a handle
+* `RawResource::as_mut_slice` takes `&mut self`
+* `Clipboard::clear` has no type parameter
+* `Font::add_memory_font` takes a `&[u8]`
+* The minimum version of Rust is 1.70
+
+1.0.13
+* Released on crates.io from the last commit of the original repository
+
 1.0.12
 * A new plotting control
 * Added support for system key events  (thanks to dnlmlr)

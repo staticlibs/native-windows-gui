@@ -1,5 +1,8 @@
 # Native Windows GUI
 
+> This is a fork of [gabdube/native-windows-gui](https://github.com/gabdube/native-windows-gui), which is not developed any more.
+> It fixes memory safety problems, leaks and crashes of the original version, and keeps its API. See the [changelog](changelog.md).
+
 Welcome to Native Windows GUI (aka NWG). A rust library to develop native GUI applications on the desktop for Microsoft Windows.
 
 NWG is a very light wrapper over WINAPI. It allows you, the developer, to handle
@@ -32,6 +35,13 @@ native-windows-gui = "1.0.12"
 native-windows-derive = "1.0.3" # Optional. Only if the derive macro is used.
 ```
 
+This installs the original version. To use the fork, also for the dependencies that use NWG, add:
+
+```toml
+[patch.crates-io]
+native-windows-gui = { git = "https://github.com/staticlibs/native-windows-gui" }
+```
+
 And then, in main.rs or lib.rs :
 
 ```rust
@@ -55,11 +65,12 @@ nwg = {version = "^1.0.12", package = "native-windows-gui"}
 See it for yourself. NWG has plenty of examples and a fully interactive test suite. The only thing you need to do is:
 
 ```bash
-git clone git@github.com:gabdube/native-windows-gui.git
+git clone https://github.com/staticlibs/native-windows-gui.git
 
 cd native-windows-gui/native-windows-gui # Running the tests from the workspace screws up the features
 
-cargo test everything --features "all"  # For the test suite
+cargo test                                             # Tests that run on their own
+cargo test everything -- --ignored --test-threads=1    # Interactive test suite
 cargo run --example basic
 cargo run --example calculator
 cargo run --example message_bank
