@@ -497,7 +497,7 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
     use crate::events::*;
 
     use winapi::um::commctrl::TTN_GETDISPINFOW;
-    use winapi::um::winuser::{GetClassNameW, GetMenuItemID, GetSubMenu};
+    use winapi::um::winuser::{GetClassNameW, GetMenuItemID, GetSubMenu, VK_ESCAPE};
     use winapi::um::winuser::{WM_CLOSE, WM_COMMAND, WM_MENUCOMMAND, WM_TIMER, WM_NOTIFY, WM_HSCROLL, WM_VSCROLL, WM_LBUTTONDOWN, WM_LBUTTONUP,
       WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_MOVE, WM_PAINT, WM_MOUSEMOVE, WM_CONTEXTMENU, WM_INITMENUPOPUP, WM_MENUSELECT, WM_EXITSIZEMOVE,
       WM_ENTERSIZEMOVE, SIZE_MAXIMIZED, SIZE_MINIMIZED, WM_KEYDOWN, WM_KEYUP, WM_CHAR, WM_MOUSEWHEEL, WM_DROPFILES, GET_WHEEL_DELTA_WPARAM,
@@ -522,16 +522,14 @@ unsafe extern "system" fn process_events(hwnd: HWND, msg: UINT, w: WPARAM, l: LP
                 _ /* WM_KEYUP */ => Event::OnKeyRelease,
             };
 
-            // Block the textbox ESC key from closing the whole application
-            if w == 27 {
-                if is_textbox_control(hwnd) {
-                    return 0;
-                }
-            }
-
             let keycode = w as u32;
             let data = EventData::OnKey(keycode);
             callback(evt, data, base_handle);
+
+            // Block the default action of the ESC key in textboxes: it closes the parent window
+            if w == VK_ESCAPE as usize && is_textbox_control(hwnd) {
+                return 0;
+            }
         },
         WM_NOTIFY => {
             let code = {
