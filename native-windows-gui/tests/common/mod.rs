@@ -20,6 +20,8 @@ pub fn pump() {
 
 pub fn window() -> nwg::Window {
     nwg::init().unwrap();
+    // `init` does not do it with the feature `no-styling`. A build of the whole workspace has it, because an example uses it.
+    nwg::enable_visual_styles();
 
     let mut window = nwg::Window::default();
     nwg::Window::builder()

@@ -483,7 +483,7 @@ impl GlbFile {
 
 #[test]
 fn test_glb() {
-    let cube = GlbFile::open("./assets/models/BoxTextured.glb").expect("Failed to load file");
+    let cube = GlbFile::open("./models/box.glb").expect("Failed to load file");
     let json = cube.json();
 
     let meshes = json.get("meshes").expect("No meshes in glb file");
@@ -496,7 +496,7 @@ fn test_glb() {
     assert!(no_mesh.is_ok(), "Failing to find a mesh should not raise an error");
     assert!(no_mesh.unwrap().is_none(), "no_mesh should be none");
 
-    let cube_mesh = cube.simple_mesh_by_name("Mesh");
+    let cube_mesh = cube.simple_mesh_by_name("Cube");
     assert!(cube_mesh.is_ok(), "mesh_by_name should be ok");
     assert!(cube_mesh.unwrap().is_some(), "cube_mesh should be some");
 
@@ -504,7 +504,7 @@ fn test_glb() {
     match cube_mesh.get("name") {
         Some(name) => {
             assert!(name.is_string(), "Name should be string");
-            assert!(name.as_str().unwrap() == "Mesh", "Name should be \"Mesh\"");
+            assert!(name.as_str().unwrap() == "Cube", "Name should be \"Cube\"");
         },
         None => panic!("Mesh should have a name")
     };
