@@ -1,7 +1,8 @@
 use crate::controls::ControlHandle;
-use crate::win32::window::bind_raw_event_handler_inner;
+use crate::win32::window::{RawEventHandler, unbind_raw_event_handler};
 use crate::win32::window_helper as wh;
 use crate::NwgError;
+use super::{ControlPosition, apply_positions, bind_layout};
 use winapi::shared::windef::{HWND};
 use std::rc::Rc;
 use std::cell::RefCell;
@@ -50,6 +51,9 @@ impl GridLayoutItem {
 pub struct GridLayoutInner {
     /// The control that holds the layout
     base: HWND,
+
+    /// The handler that resizes the layout with its parent
+    handler: Option<RawEventHandler>,
 
     /// The children of the control that fit in the layout
     children: Vec<GridLayoutItem>,
@@ -109,6 +113,7 @@ impl GridLayout {
     pub fn builder() -> GridLayoutBuilder {
         let layout = GridLayoutInner {
             base: ptr::null_mut(),
+            handler: None,
             children: Vec::new(),
             margins: [5, 5, 5, 5],
             spacing: 5,
@@ -328,8 +333,7 @@ impl GridLayout {
     ///  Panic:
     ///   - The layout must have been successfully built otherwise this function will panic.
     pub fn resize(&self, w: u32, h: u32) {
-        let inner = self.inner.borrow();
-        if inner.base.is_null() {
+        if self.inner.borrow().base.is_null() {
             panic!("Grid layout is not bound to a parent control.")
         }
         self.update_layout(w, h);
@@ -340,12 +344,12 @@ impl GridLayout {
     /// Panic:
     ///   - The layout must have been successfully built otherwise this function will panic.
     pub fn fit(&self) {
-        let inner = self.inner.borrow();
-        if inner.base.is_null() {
+        let base = self.inner.borrow().base;
+        if base.is_null() {
             panic!("Grid layout is not bound to a parent control.")
         }
 
-        let (w, h) = unsafe { wh::get_window_size(inner.base) };
+        let (w, h) = unsafe { wh::get_window_size(base) };
         self.update_layout(w, h);
     }
 
@@ -404,15 +408,12 @@ impl GridLayout {
         if width > max_w { width = max_w; }
         if height > max_h { height = max_h; }
 
-        let column_count = match inner.column_count {
-            Some(c) => c,
-            None => children.iter().map(|item| item.col + item.col_span).max().unwrap_or(1)
-        };
+        // Items outside of the maximum values extend the grid
+        let used_columns = children.iter().map(|item| item.col + item.col_span).max().unwrap_or(1);
+        let column_count = inner.column_count.unwrap_or(1).max(used_columns).max(1);
 
-        let row_count = match inner.row_count {
-            Some(c) => c,
-            None => children.iter().map(|item| item.row + item.row_span).max().unwrap_or(1)
-        };
+        let used_rows = children.iter().map(|item| item.row + item.row_span).max().unwrap_or(1);
+        let row_count = inner.row_count.unwrap_or(1).max(used_rows).max(1);
 
         if width < (m_right + m_left) + ((sp * 2) * column_count) {
             return;
@@ -449,22 +450,25 @@ impl GridLayout {
             }
         }
 
-        let mut last_handle = None;
+        let mut positions = Vec::with_capacity(children.len());
         for item in inner.children.iter() {
             let x: u32 = m_left + (sp + (sp2 * item.col)) + columns[0..(item.col as usize)].iter().sum::<u32>();
             let y: u32 = m_top + (sp + (sp2 * item.row)) + rows[0..(item.row as usize)].iter().sum::<u32>();
 
-            let local_width: u32 = &columns[(item.col as usize)..((item.col + item.col_span) as usize)].iter().sum::<u32>() + (sp2 * (item.col_span - 1));
-            let local_height: u32 = &rows[(item.row as usize)..((item.row + item.row_span) as usize)].iter().sum::<u32>() + (sp2 * (item.row_span - 1));
+            let local_width: u32 = &columns[(item.col as usize)..((item.col + item.col_span) as usize)].iter().sum::<u32>() + (sp2 * item.col_span.saturating_sub(1));
+            let local_height: u32 = &rows[(item.row as usize)..((item.row + item.row_span) as usize)].iter().sum::<u32>() + (sp2 * item.row_span.saturating_sub(1));
 
-            unsafe {
-                wh::set_window_position(item.control, x as i32, y as i32);
-                wh::set_window_size(item.control, local_width, local_height, false);
-                wh::set_window_after(item.control, last_handle)
-            }
-
-            last_handle = Some(item.control);
+            positions.push(ControlPosition {
+                control: item.control,
+                x: x as i32,
+                y: y as i32,
+                width: local_width as i32,
+                height: local_height as i32
+            });
         }
+
+        drop(inner);
+        apply_positions(&positions);
     }
 }
 
@@ -473,6 +477,7 @@ impl Default for GridLayout {
     fn default() -> GridLayout {
         let inner = GridLayoutInner {
             base: ptr::null_mut(),
+            handler: None,
             children: Vec::new(),
             margins: [5, 5, 5, 5],
             min_size: [0, 0],
@@ -565,9 +570,6 @@ impl GridLayoutBuilder {
     /// Build the layout object and bind the callback.
     /// Children must only contains window object otherwise this method will panic.
     pub fn build(self, layout: &GridLayout) -> Result<(), NwgError> {
-        use winapi::um::winuser::WM_SIZE;
-        use winapi::shared::minwindef::{HIWORD, LOWORD};
-
         if self.layout.base.is_null() {
             return Err(NwgError::layout_create("Gridlayout does not have a parent."));
         }
@@ -586,12 +588,16 @@ impl GridLayoutBuilder {
         }
         
         let (w, h) = unsafe { wh::get_window_size(self.layout.base) };
-        let base_handle = ControlHandle::Hwnd(self.layout.base);
+        let base = self.layout.base;
 
-        // Saves the new layout. TODO: should free the old one too (if any)
+        // Saves the new layout. Free the old layout (if there is one)
         {
             let mut layout_inner = layout.inner.borrow_mut();
-            *layout_inner = self.layout;        
+            if let Some(handler) = layout_inner.handler.as_ref() {
+                drop(unbind_raw_event_handler(handler));
+            }
+
+            *layout_inner = self.layout;
         }
 
         // Initial layout update
@@ -599,21 +605,8 @@ impl GridLayoutBuilder {
        
         // Bind the event handler
         let event_layout = layout.clone();
-        let cb = move |_h, msg, _w, l| {
-            if msg == WM_SIZE {
-                let size = l as u32;
-                let width = LOWORD(size) as i32;
-                let height = HIWORD(size) as i32;
-                let (w, h) = unsafe { crate::win32::high_dpi::physical_to_logical(width, height) };
-                GridLayout::update_layout(&event_layout, w as u32, h as u32);
-            }
-            None
-        };
-
-        /// Keep generating ids so that multiple layouts can be applied to the same parent
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static BOX_LAYOUT_ID: AtomicUsize = AtomicUsize::new(0x8FFF); 
-        bind_raw_event_handler_inner(&base_handle, BOX_LAYOUT_ID.fetch_add(1, Ordering::SeqCst), cb).unwrap();
+        let handler = bind_layout(base, move |w, h| event_layout.update_layout(w, h));
+        layout.inner.borrow_mut().handler = Some(handler);
 
         Ok(())
     }

@@ -1,7 +1,8 @@
 use crate::controls::ControlHandle;
-use crate::win32::window::bind_raw_event_handler_inner;
+use crate::win32::window::{RawEventHandler, unbind_raw_event_handler};
 use crate::win32::window_helper as wh;
 use crate::NwgError;
+use super::{ControlPosition, apply_positions, bind_layout};
 use winapi::shared::windef::{HWND};
 use std::rc::Rc;
 use std::cell::RefCell;
@@ -39,6 +40,9 @@ pub struct DynLayoutInner {
     /// The control that holds the layout
     base: HWND,
 
+    /// The handler that resizes the layout with its parent
+    handler: Option<RawEventHandler>,
+
     /// The children of the control that fit in the layout
     children: Vec<DynLayoutItem>,
 }
@@ -53,6 +57,7 @@ impl DynLayout {
     pub fn builder() -> DynLayoutBuilder {
         let layout = DynLayoutInner {
             base: ptr::null_mut(),
+            handler: None,
             children: Vec::new(),
         };
 
@@ -186,8 +191,7 @@ impl DynLayout {
     ///  Panic:
     ///   - The layout must have been successfully built otherwise this function will panic.
     pub fn resize(&self, w: u32, h: u32) {
-        let inner = self.inner.borrow();
-        if inner.base.is_null() {
+        if self.inner.borrow().base.is_null() {
             panic!("Layout is not bound to a parent control.")
         }
         self.update_layout(w, h);
@@ -198,20 +202,16 @@ impl DynLayout {
     /// Panic:
     ///   - The layout must have been successfully built otherwise this function will panic.
     pub fn fit(&self) {
-        let inner = self.inner.borrow();
-        if inner.base.is_null() {
+        let base = self.inner.borrow().base;
+        if base.is_null() {
             panic!("Layout is not bound to a parent control.")
         }
 
-        let (w, h) = unsafe { wh::get_window_size(inner.base) };
+        let (w, h) = unsafe { wh::get_window_size(base) };
         self.update_layout(w, h);
     }
 
     fn update_layout(&self, width: u32, height: u32) -> () {
-        use winapi::um::winuser::{BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos};
-        use winapi::um::winuser::{HWND_TOP, SWP_NOZORDER, SWP_NOREPOSITION, SWP_NOACTIVATE, SWP_NOCOPYBITS};
-        use winapi::ctypes::c_int;
-
         let inner = self.inner.borrow();
         if inner.base.is_null() || inner.children.len() == 0 {
             return;
@@ -220,31 +220,25 @@ impl DynLayout {
         let xdelta = 0.01 * width as f32;
         let ydelta = 0.01 * height as f32;
 
-        unsafe {
-            let hdwp = BeginDeferWindowPos(inner.children.len() as c_int);
+        let mut positions = Vec::with_capacity(inner.children.len());
+        for item in inner.children.iter() {
+            let mut x = item.pos_init.0;
+            if item.mv.0 > 0 { x += (xdelta * item.mv.0 as f32) as i32; }
 
-            let mut last_handle = None;
-            for item in inner.children.iter() {
-                let mut x = item.pos_init.0;
-                if item.mv.0 > 0 { x += (xdelta * item.mv.0 as f32) as i32; }
+            let mut y = item.pos_init.1;
+            if item.mv.1 > 0 { y += (ydelta * item.mv.1 as f32) as i32; }
 
-                let mut y = item.pos_init.1;
-                if item.mv.1 > 0 { y += (ydelta * item.mv.1 as f32) as i32; }
+            let mut width = item.size_init.0;
+            if item.sz.0 > 0 { width += (xdelta * item.sz.0 as f32) as i32; }
 
-                let mut w = item.size_init.0;
-                if item.sz.0 > 0 { w += (xdelta * item.sz.0 as f32) as i32; }
+            let mut height = item.size_init.1;
+            if item.sz.1 > 0 { height += (ydelta * item.sz.1 as f32) as i32; }
 
-                let mut h = item.size_init.1;
-                if item.sz.1 > 0 { h += (ydelta * item.sz.1 as f32) as i32; }
-
-                DeferWindowPos(hdwp, item.control, HWND_TOP, x, y, w, h, SWP_NOZORDER | SWP_NOREPOSITION | SWP_NOACTIVATE | SWP_NOCOPYBITS);
-
-                wh::set_window_after(item.control, last_handle);
-                last_handle = Some(item.control);
-            }
-
-            EndDeferWindowPos(hdwp);
+            positions.push(ControlPosition { control: item.control, x, y, width, height });
         }
+
+        drop(inner);
+        apply_positions(&positions);
     }
 }
 
@@ -253,6 +247,7 @@ impl Default for DynLayout {
     fn default() -> DynLayout {
         let inner = DynLayoutInner {
             base: ptr::null_mut(),
+            handler: None,
             children: Vec::new(),
         };
 
@@ -306,19 +301,20 @@ impl DynLayoutBuilder {
     /// Build the layout object and bind the callback.
     /// Children must only contains window object otherwise this method will panic.
     pub fn build(self, layout: &DynLayout) -> Result<(), NwgError> {
-        use winapi::um::winuser::WM_SIZE;
-        use winapi::shared::minwindef::{HIWORD, LOWORD};
-
         if self.layout.base.is_null() {
             return Err(NwgError::layout_create("DynLayout does not have a parent."));
         }
 
         let (w, h) = unsafe { wh::get_window_size(self.layout.base) };
-        let base_handle = ControlHandle::Hwnd(self.layout.base);
+        let base = self.layout.base;
 
-        // Saves the new layout. TODO: should free the old one too (if any)
+        // Saves the new layout. Free the old layout (if there is one)
         {
             let mut layout_inner = layout.inner.borrow_mut();
+            if let Some(handler) = layout_inner.handler.as_ref() {
+                drop(unbind_raw_event_handler(handler));
+            }
+
             *layout_inner = self.layout;
         }
 
@@ -327,21 +323,8 @@ impl DynLayoutBuilder {
 
         // Bind the event handler
         let event_layout = layout.clone();
-        let cb = move |_h, msg, _w, l| {
-            if msg == WM_SIZE {
-                let size = l as u32;
-                let width = LOWORD(size) as i32;
-                let height = HIWORD(size) as i32;
-                let (w, h) = unsafe { crate::win32::high_dpi::physical_to_logical(width, height) };
-                DynLayout::update_layout(&event_layout, w as u32, h as u32);
-            }
-            None
-        };
-
-        /// Keep generating ids so that multiple layouts can be applied to the same parent
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static BOX_LAYOUT_ID: AtomicUsize = AtomicUsize::new(0x8FFF);
-        bind_raw_event_handler_inner(&base_handle, BOX_LAYOUT_ID.fetch_add(1, Ordering::SeqCst), cb).unwrap();
+        let handler = bind_layout(base, move |w, h| event_layout.update_layout(w, h));
+        layout.inner.borrow_mut().handler = Some(handler);
 
         Ok(())
     }

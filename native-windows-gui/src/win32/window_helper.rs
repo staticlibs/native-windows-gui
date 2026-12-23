@@ -461,7 +461,7 @@ impl DeferredWindowPositioner {
         }
     }
 
-    /// Defers a window positioning
+    /// Defers a window positioning. Like the other functions, it takes logical pixels.
     pub fn defer_pos(
         &mut self, 
         hwnd: HWND,
@@ -471,10 +471,12 @@ impl DeferredWindowPositioner {
         cx: i32,
         cy: i32,
     ) -> Result<(), &'static str> {
-        use ::winapi::um::winuser::DeferWindowPos;
+        use ::winapi::um::winuser::{DeferWindowPos, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER};
 
         let handle = unsafe {
-            DeferWindowPos(self.handle, hwnd, hwnd_insertafter, x, y, cx, cy, 0)
+            let (x, y) = high_dpi::logical_to_physical(x, y);
+            let (cx, cy) = high_dpi::logical_to_physical(cx, cy);
+            DeferWindowPos(self.handle, hwnd, hwnd_insertafter, x, y, cx, cy, SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOOWNERZORDER)
         };
 
         self.handle = handle;

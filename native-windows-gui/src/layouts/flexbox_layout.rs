@@ -1,9 +1,10 @@
 use crate::controls::ControlHandle;
 use crate::win32::window_helper as wh;
-use crate::win32::window::{RawEventHandler, unbind_raw_event_handler, bind_raw_event_handler_inner};
+use crate::win32::window::{RawEventHandler, unbind_raw_event_handler};
+use super::{ControlPosition, apply_positions, bind_layout};
 use crate::NwgError;
 use winapi::shared::windef::HWND;
-use std::{ptr, rc::Rc, cell::{RefCell, RefMut, Ref} };
+use std::{ptr, rc::{Rc, Weak}, cell::{RefCell, RefMut, Ref} };
 
 use stretch::{
     number::Number,
@@ -40,9 +41,9 @@ struct FlexboxLayoutInner {
     handler: Option<RawEventHandler>,
     style: Style,
     children: Vec<FlexboxLayoutChild>,
-    parent_layout: Option<FlexboxLayout>,
+    // Weak because the parent already owns its children
+    parent_layout: Option<Weak<RefCell<FlexboxLayoutInner>>>,
 }
-
 
 /**
     A flexbox layout that organizes the children control in a parent control.
@@ -211,122 +212,99 @@ impl FlexboxLayout {
         - The layout must have been successfully built otherwise this function will panic.
     */
     pub fn fit(&self) -> Result<(), stretch::Error> {
-        let inner = self.inner.borrow();
-        if inner.base.is_null() {
-            panic!("FlexboxLayout is not bound to a parent control.")
-        }
+        let (base, parent_layout) = {
+            let inner = self.inner.borrow();
+            if inner.base.is_null() {
+                panic!("FlexboxLayout is not bound to a parent control.")
+            }
 
-        if let Some(parent_layout) = &inner.parent_layout {
-            parent_layout.fit()
-        } 
-        else {
-            let (w, h) = unsafe { wh::get_window_size(inner.base) };
-            self.update_layout(w, h, (0, 0))
+            (inner.base, inner.parent_layout.as_ref().and_then(|p| p.upgrade()))
+        };
+
+        match parent_layout {
+            Some(inner) => FlexboxLayout { inner }.fit(),
+            None => {
+                let (w, h) = unsafe { wh::get_window_size(base) };
+                self.update_layout(w, h)
+            }
+        }
+    }
+
+    // Sets the parent_layout of any child layout to this layout
+    fn link_children(&self) {
+        for child in self.inner.borrow().children.iter() {
+            if let FlexboxLayoutChild::Flexbox(child_layout) = child {
+                child_layout.inner.borrow_mut().parent_layout = Some(Rc::downgrade(&self.inner));
+            }
         }
     }
 
     // Utility function to compile tree of children nodes for layout purposes
-    // Also returns the total number of children items to allow cleaner deferred positioning
-    fn build_child_nodes(children: &Vec<FlexboxLayoutChild>, stretch: &mut Stretch) -> Result<(usize, Vec<Node>), stretch::Error> {
+    fn build_child_nodes(children: &Vec<FlexboxLayoutChild>, stretch: &mut Stretch) -> Result<Vec<Node>, stretch::Error> {
         let mut nodes = Vec::new();
-        let mut item_count = 0;
 
         for child in children.iter() {
             match child {
                 FlexboxLayoutChild::Item(child) =>{
                     nodes.push(stretch.new_node(child.style, Vec::new())?);
-                    item_count += 1;
                 },
                 FlexboxLayoutChild::Flexbox(child) => {
-                    let (child_count, child_nodes) = FlexboxLayout::build_child_nodes(child.children().children(), stretch)?;
+                    let child_nodes = FlexboxLayout::build_child_nodes(child.children().children(), stretch)?;
                     nodes.push(stretch.new_node(child.style(), child_nodes)?);
-                    item_count += child_count;
                 },
             };
         }
 
-        Ok((item_count, nodes))
+        Ok(nodes)
     }
 
-    // Applies the calculated item positions for this layout
-    // Uses deferred window positioning to prevent rendering artefacts
-    fn apply_layout_deferred(positioner: &mut wh::DeferredWindowPositioner, stretch: &mut Stretch, nodes: Vec<Node>, children: &Vec<FlexboxLayoutChild>, last_handle: &mut Option<HWND>, offset: (i32, i32)) -> Result<(), stretch::Error> {
-        use FlexboxLayoutChild as Child;
-
+    // Collects the calculated positions of all the items in this layout and its sublayouts
+    fn collect_positions(stretch: &Stretch, nodes: Vec<Node>, children: &Vec<FlexboxLayoutChild>, offset: (i32, i32), positions: &mut Vec<ControlPosition>) -> Result<(), stretch::Error> {
         for (node, child) in nodes.into_iter().zip(children.iter()) {
             let layout = stretch.layout(node)?;
             let Point { x, y } = layout.location;
             let Size { width, height } = layout.size;
 
+            // Locations are relative to the parent node
+            let (x, y) = (x as i32 + offset.0, y as i32 + offset.1);
+
             match child {
-                Child::Item(child) => {
-                    positioner.defer_pos(child.control, last_handle.unwrap_or(std::ptr::null_mut()), x as i32 + offset.0, y as i32 + offset.1, width as i32, height as i32).ok();
-                    last_handle.replace(child.control);                    
+                FlexboxLayoutChild::Item(child) => {
+                    positions.push(ControlPosition { control: child.control, x, y, width: width as i32, height: height as i32 });
                 },
-                Child::Flexbox(child) => {
+                FlexboxLayoutChild::Flexbox(child) => {
                     let children_nodes = stretch.children(node)?;
-                    FlexboxLayout::apply_layout_deferred(positioner, stretch, children_nodes, child.children().children(), last_handle, (x as i32, y as i32))?;
+                    FlexboxLayout::collect_positions(stretch, children_nodes, child.children().children(), (x, y), positions)?;
                 }
             }
-            
         }
 
         Ok(())
     }
 
-    // Applies the calculated item positions for this layout
-    // Uses immediate window positioning, which might cause visual artefacts in some cases
-    fn apply_layout_immediate(stretch: &mut Stretch, nodes: Vec<Node>, children: &Vec<FlexboxLayoutChild>, last_handle: &mut Option<HWND>, offset: (i32, i32)) -> Result<(), stretch::Error> {
-        use FlexboxLayoutChild as Child;
+    fn update_layout(&self, width: u32, height: u32) -> Result<(), stretch::Error> {
+        let mut positions = Vec::new();
 
-        for (node, child) in nodes.into_iter().zip(children.iter()) {
-            let layout = stretch.layout(node)?;
-            let Point { x, y } = layout.location;
-            let Size { width, height } = layout.size;
-
-            match child {
-                Child::Item(child) => unsafe {
-                    wh::set_window_position(child.control, x as i32 + offset.0, y as i32 + offset.1);
-                    wh::set_window_size(child.control, width as u32, height as u32, false);
-                    wh::set_window_after(child.control, *last_handle);
-                    last_handle.replace(child.control);                    
-                },
-                Child::Flexbox(child) => {
-                    let children_nodes = stretch.children(node)?;
-                    FlexboxLayout::apply_layout_immediate(stretch, children_nodes, child.children().children(), last_handle, (x as i32, y as i32))?;
-                }
+        {
+            let inner = self.inner.borrow();
+            if inner.base.is_null() || inner.children.len() == 0 {
+                return Ok(());
             }
-            
+
+            let mut stretch = Stretch::new();
+            let nodes = FlexboxLayout::build_child_nodes(&inner.children, &mut stretch)?;
+
+            let mut style = inner.style.clone();
+            style.size = Size { width: Dimension::Points(width as f32), height: Dimension::Points(height as f32) };
+            let node = stretch.new_node(style, nodes.clone())?;
+
+            stretch.compute_layout(node, Size::undefined())?;
+            FlexboxLayout::collect_positions(&stretch, nodes, &inner.children, (0, 0), &mut positions)?;
         }
+
+        apply_positions(&positions);
 
         Ok(())
-    }
-
-    fn update_layout(&self, width: u32, height: u32, offset: (i32, i32)) -> Result<(), stretch::Error> {
-        let inner = self.inner.borrow();
-        if inner.base.is_null() || inner.children.len() == 0 {
-            return Ok(());
-        }
-
-        let mut stretch = Stretch::new();
-        let (item_count, nodes) = FlexboxLayout::build_child_nodes(&inner.children, &mut stretch)?;
-
-        let mut style = inner.style.clone();
-        style.size = Size { width: Dimension::Points(width as f32), height: Dimension::Points(height as f32) };
-        let node = stretch.new_node(style, nodes.clone())?;
-
-        stretch.compute_layout(node, Size::undefined())?;
-
-        // Keep a fallback case to prevent panics if the layout is too large to be deferred
-        if let Ok(mut positioner) = wh::DeferredWindowPositioner::new(item_count as i32) {
-            let layout_result = FlexboxLayout::apply_layout_deferred(&mut positioner, &mut stretch, nodes, self.children().children(), &mut None, offset);
-            positioner.end();
-    
-            layout_result
-        }
-        else {
-            FlexboxLayout::apply_layout_immediate(&mut stretch, nodes, self.children().children(), &mut None, offset)
-        }
     }
 }
 
@@ -539,15 +517,12 @@ impl FlexboxLayoutBuilder {
 
     /// Build the layout object and bind the callback.
     pub fn build(mut self, layout: &FlexboxLayout) -> Result<(), NwgError> {
-        use winapi::um::winuser::WM_SIZE;
-        use winapi::shared::minwindef::{HIWORD, LOWORD};
-
         if self.layout.base.is_null() {
             return Err(NwgError::layout_create("Flexboxlayout does not have a parent."));
         }
 
         let (w, h) = unsafe { wh::get_window_size(self.layout.base) };
-        let base_handle = ControlHandle::Hwnd(self.layout.base);
+        let base = self.layout.base;
 
         // Auto compute size if enabled
         if self.auto_size {
@@ -580,48 +555,25 @@ impl FlexboxLayoutBuilder {
         // Saves the new layout. Free the old layout (if there is one)
         {
             let mut layout_inner = layout.inner.borrow_mut();
-            if layout_inner.handler.is_some() {
-                drop(unbind_raw_event_handler(layout_inner.handler.as_ref().unwrap()));
+            if let Some(handler) = layout_inner.handler.as_ref() {
+                drop(unbind_raw_event_handler(handler));
             }
-            
-            *layout_inner = self.layout;        
+
+            *layout_inner = self.layout;
         }
 
-        // Sets the parent_layout of any child layout to this layout
-        for child in layout.inner.borrow_mut().children.iter_mut() {
-            match child {
-                FlexboxLayoutChild::Item(_) => {},
-                FlexboxLayoutChild::Flexbox(child_layout) => { 
-                    child_layout.inner.borrow_mut().parent_layout.replace(layout.clone()); 
-                },
-            }
-        }
+        layout.link_children();
 
         // Initial layout update
-        layout.update_layout(w, h, (0, 0)).expect("Failed to compute layout");
+        layout.update_layout(w, h).expect("Failed to compute layout");
 
-        // Fetch a new ID for the layout handler
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static FLEX_LAYOUT_ID: AtomicUsize = AtomicUsize::new(0x9FFF); 
-        let handler_id = FLEX_LAYOUT_ID.fetch_add(1, Ordering::SeqCst);
- 
         // Bind the event handler
         let event_layout = layout.clone();
-        let cb = move |_h, msg, _w, l| {
-            if msg == WM_SIZE {
-                let size = l as u32;
-                let width = LOWORD(size) as i32;
-                let height = HIWORD(size) as i32;
-                let (w, h) = unsafe { crate::win32::high_dpi::physical_to_logical(width, height) };
-                FlexboxLayout::update_layout(&event_layout, w as u32, h as u32, (0, 0)).expect("Failed to compute layout!");
-            }
-            None
-        };
+        let handler = bind_layout(base, move |w, h| {
+            event_layout.update_layout(w, h).expect("Failed to compute layout!");
+        });
 
-        {
-            let mut layout_inner = layout.inner.borrow_mut();
-            layout_inner.handler = Some(bind_raw_event_handler_inner(&base_handle, handler_id, cb).unwrap());
-        }
+        layout.inner.borrow_mut().handler = Some(handler);
 
         Ok(())
     }
@@ -663,12 +615,14 @@ impl FlexboxLayoutBuilder {
         // Saves the new layout. Free the old layout (if there is one)
         {
             let mut layout_inner = layout.inner.borrow_mut();
-            if layout_inner.handler.is_some() {
-                drop(unbind_raw_event_handler(layout_inner.handler.as_ref().unwrap()));
+            if let Some(handler) = layout_inner.handler.as_ref() {
+                drop(unbind_raw_event_handler(handler));
             }
-            
-            *layout_inner = self.layout;        
+
+            *layout_inner = self.layout;
         }
+
+        layout.link_children();
 
         Ok(())
     }
