@@ -1,7 +1,6 @@
 use winapi::um::shellapi::{NIIF_NONE, NIIF_INFO, NIIF_WARNING, NIIF_ERROR, NIIF_USER, NIIF_NOSOUND, NIIF_LARGE_ICON, NIIF_RESPECT_QUIET_TIME};
 use winapi::um::shellapi::{Shell_NotifyIconW, NOTIFYICONDATAW};
 use super::{ControlBase, ControlHandle};
-use crate::win32::base_helper::to_utf16;
 use crate::win32::window_helper as wh;
 use crate::{Icon, NwgError};
 use winapi::um::winnt::WCHAR;

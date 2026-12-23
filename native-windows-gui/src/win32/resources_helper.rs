@@ -386,7 +386,7 @@ pub unsafe fn create_file_dialog<'a, 'b>(
         "Filedialog creation failed"
     )?;
 
-    let file_dialog = &mut *handle;
+    let file_dialog = &*handle;
     let use_dir = if action == FileDialogAction::OpenDirectory { FOS_PICKFOLDERS } else { 0 };
     let multiselect = if multiselect { FOS_ALLOWMULTISELECT } else { 0 };
 
@@ -410,7 +410,7 @@ pub unsafe fn create_file_dialog<'a, 'b>(
 
 
 #[cfg(feature = "file-dialog")]
-pub unsafe fn file_dialog_set_default_folder<'a>(dialog: &mut IFileDialog, folder_name: &'a str) -> Result<(), NwgError> {
+pub unsafe fn file_dialog_set_default_folder<'a>(dialog: &IFileDialog, folder_name: &'a str) -> Result<(), NwgError> {
     use winapi::um::shobjidl_core::{SFGAOF};
     use winapi::um::objidl::IBindCtx;
     use winapi::shared::{guiddef::REFIID, ntdef::{HRESULT, PCWSTR}};
@@ -432,12 +432,13 @@ pub unsafe fn file_dialog_set_default_folder<'a>(dialog: &mut IFileDialog, folde
         "Failed to find the default folder"
     )?;
 
-    let shellitem = &mut *shellitem;
+    let item = shellitem;
+    let shellitem = &*shellitem;
     let mut file_properties: SFGAOF = 0;
     let is_folder = shellitem.GetAttributes(SFGAO_FOLDER, &mut file_properties) >= 0 && file_properties & SFGAO_FOLDER == SFGAO_FOLDER;
 
     let result = match is_folder {
-        true => com_result(dialog.SetDefaultFolder(shellitem), "Failed to set default folder"),
+        true => com_result(dialog.SetDefaultFolder(item), "Failed to set default folder"),
         false => Err(NwgError::file_dialog(format!("The default folder is not a folder: {:?}", folder_name)))
     };
 
@@ -448,7 +449,7 @@ pub unsafe fn file_dialog_set_default_folder<'a>(dialog: &mut IFileDialog, folde
 
 
 #[cfg(feature = "file-dialog")]
-pub unsafe fn file_dialog_set_filters<'a>(dialog: &mut IFileDialog, filters: &'a str) -> Result<(), NwgError> {
+pub unsafe fn file_dialog_set_filters<'a>(dialog: &IFileDialog, filters: &'a str) -> Result<(), NwgError> {
     use winapi::shared::minwindef::UINT;
     use winapi::um::shtypes::COMDLG_FILTERSPEC;
 
@@ -475,25 +476,25 @@ pub unsafe fn file_dialog_set_filters<'a>(dialog: &mut IFileDialog, filters: &'a
 }
 
 #[cfg(feature = "file-dialog")]
-pub unsafe fn filedialog_get_item(dialog: &mut IFileDialog) -> Result<OsString, NwgError> {
+pub unsafe fn filedialog_get_item(dialog: &IFileDialog) -> Result<OsString, NwgError> {
     let mut item: *mut IShellItem = ptr::null_mut();
     com_result(dialog.GetResult(&mut item), "Failed to get dialog item")?;
 
-    let text = get_ishellitem_path(&mut *item);
-    (&mut *item).Release();
+    let text = get_ishellitem_path(&*item);
+    (&*item).Release();
 
     text
 }
 
 #[cfg(feature = "file-dialog")]
-pub unsafe fn filedialog_get_items(dialog: &mut IFileOpenDialog) -> Result<Vec<OsString>, NwgError> {
+pub unsafe fn filedialog_get_items(dialog: &IFileOpenDialog) -> Result<Vec<OsString>, NwgError> {
     use winapi::um::shobjidl::IShellItemArray;
     use winapi::shared::minwindef::DWORD;
 
     let mut items: *mut IShellItemArray = ptr::null_mut();
     com_result(dialog.GetResults(&mut items), "Failed to get dialog items")?;
 
-    let items = &mut *items;
+    let items = &*items;
     let mut count: DWORD = 0;
     items.GetCount(&mut count);
     
@@ -505,11 +506,11 @@ pub unsafe fn filedialog_get_items(dialog: &mut IFileOpenDialog) -> Result<Vec<O
         }
 
         // Items without a path (ex: devices) are skipped
-        if let Ok(path) = get_ishellitem_path(&mut *item) {
+        if let Ok(path) = get_ishellitem_path(&*item) {
             item_names.push(path);
         }
 
-        (&mut *item).Release();
+        (&*item).Release();
     }
 
     items.Release();
@@ -518,7 +519,7 @@ pub unsafe fn filedialog_get_items(dialog: &mut IFileOpenDialog) -> Result<Vec<O
 }
 
 #[cfg(feature = "file-dialog")]
-unsafe fn get_ishellitem_path(item: &mut IShellItem) -> Result<OsString, NwgError> {
+unsafe fn get_ishellitem_path(item: &IShellItem) -> Result<OsString, NwgError> {
     use winapi::um::shobjidl_core::SIGDN_FILESYSPATH;
     use winapi::shared::ntdef::PWSTR;
     use winapi::shared::minwindef::LPVOID;
@@ -536,7 +537,7 @@ unsafe fn get_ishellitem_path(item: &mut IShellItem) -> Result<OsString, NwgErro
 }
 
 #[cfg(feature = "file-dialog")]
-pub unsafe fn file_dialog_options(dialog: &mut IFileDialog) -> Result<u32, NwgError> {
+pub unsafe fn file_dialog_options(dialog: &IFileDialog) -> Result<u32, NwgError> {
     let mut flags = 0;
     com_result(dialog.GetOptions(&mut flags), "Failed to get the file dialog options")?;
 
@@ -544,7 +545,7 @@ pub unsafe fn file_dialog_options(dialog: &mut IFileDialog) -> Result<u32, NwgEr
 }
 
 #[cfg(feature = "file-dialog")]
-pub unsafe fn toggle_dialog_flags(dialog: &mut IFileDialog, flag: u32, enabled: bool) -> Result<(), NwgError> {
+pub unsafe fn toggle_dialog_flags(dialog: &IFileDialog, flag: u32, enabled: bool) -> Result<(), NwgError> {
     let mut flags = file_dialog_options(dialog)?;
     flags = match enabled {
         true => flags | flag,

@@ -314,7 +314,7 @@ impl PlottersBackend {
         Ok(())
     }
 
-    fn target(&self) -> Ref<Target> {
+    fn target(&self) -> Ref<'_, Target> {
         self.target.borrow()
     }
 
@@ -359,7 +359,7 @@ impl PlottersBackend {
         *text_format
     }
 
-    fn target_mut(&self) -> RefMut<Target> {
+    fn target_mut(&self) -> RefMut<'_, Target> {
         self.target.borrow_mut()
     }
 

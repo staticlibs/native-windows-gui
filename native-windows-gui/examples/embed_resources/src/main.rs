@@ -55,7 +55,7 @@ impl EmbedApp {
         // Load a custom font from embed resource
         let mem_font = unsafe {
             let rc = self.embed.raw_str("INDIE", nwg::RawResourceType::Other("FONTFILE")).unwrap();
-            nwg::Font::add_memory_font(rc.as_mut_slice()).unwrap()
+            nwg::Font::add_memory_font(rc.as_slice()).unwrap()
         };
 
         let mut font = Default::default();

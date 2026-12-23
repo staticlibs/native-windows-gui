@@ -161,14 +161,14 @@ impl Font {
         Add a font resource from a binary source. Returns a memory font handle if the font was loaded succesfully.
         Send the handle to `remove_memory_font` at the end of your program to free the font from memory.
     */
-    pub fn add_memory_font(bin: &mut [u8]) -> Result<MemFont, ()> {
+    pub fn add_memory_font(bin: &[u8]) -> Result<MemFont, ()> {
         use winapi::um::wingdi::AddFontMemResourceEx;
 
         let bin_len = bin.len();
         let mut num_fonts = 0;
         let handle = unsafe {
             AddFontMemResourceEx(
-                bin.as_mut_ptr() as _,
+                bin.as_ptr() as _,
                 bin_len as _,
                 ptr::null_mut(),
                 &mut num_fonts,

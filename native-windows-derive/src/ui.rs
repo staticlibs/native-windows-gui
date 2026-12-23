@@ -661,23 +661,23 @@ impl<'a> NwgUi<'a> {
         NwgUi { controls, resources, layouts, partials, events }
     }
 
-    pub fn controls(&self) -> NwgUiControls {
+    pub fn controls(&self) -> NwgUiControls<'_> {
         NwgUiControls(self)
     }
 
-    pub fn resources(&self) -> NwgUiResources {
+    pub fn resources(&self) -> NwgUiResources<'_> {
         NwgUiResources(self)
     }
 
-    pub fn events(&self) -> NwgUiEvents {
+    pub fn events(&self) -> NwgUiEvents<'_> {
         NwgUiEvents(self)
     }
 
-    pub fn layouts(&self) -> NwgUiLayouts {
+    pub fn layouts(&self) -> NwgUiLayouts<'_> {
         NwgUiLayouts(self)
     }
 
-    pub fn partials(&self) -> NwgUiPartials {
+    pub fn partials(&self) -> NwgUiPartials<'_> {
         NwgUiPartials(self)
     }
 

@@ -5,17 +5,14 @@ use syn::punctuated::Punctuated;
 #[derive(Debug)]
 pub struct Param {
     pub ident: syn::Ident,
-    pub sep: Token![:],
     pub e: syn::Expr,
 }
 
 impl Parse for Param {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        Ok(Param {
-            ident: input.parse()?,
-            sep: input.parse()?,
-            e: input.parse()?,
-        })
+        let ident = input.parse()?;
+        input.parse::<Token![:]>()?;
+        Ok(Param { ident, e: input.parse()? })
     }
 }
 

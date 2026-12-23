@@ -56,10 +56,10 @@ const NOT_BOUND: &'static str = "FileDialog is not yet bound to a winapi object"
 
 impl FileDialog {
 
-    fn dialog(&self) -> Result<&mut IFileDialog, NwgError> {
+    fn dialog(&self) -> Result<&IFileDialog, NwgError> {
         match self.handle.is_null() {
             true => Err(NwgError::file_dialog(NOT_BOUND)),
-            false => Ok(unsafe { &mut *self.handle })
+            false => Ok(unsafe { &*self.handle })
         }
     }
 
@@ -129,7 +129,7 @@ impl FileDialog {
         }
 
         unsafe {
-            rh::filedialog_get_items(&mut *(self.dialog()? as *mut IFileDialog as *mut IFileOpenDialog))
+            rh::filedialog_get_items(&*(self.dialog()? as *const IFileDialog as *const IFileOpenDialog))
         }
     }
 

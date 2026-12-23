@@ -106,8 +106,6 @@ impl SharedMemory {
                 None => {}
             }
 
-            drop(header);
-
             CloseHandle(self.handle);
         }
     }

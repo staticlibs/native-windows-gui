@@ -188,6 +188,7 @@ fn close() {
 #[ignore = "opens windows and waits for a person: cargo test -- --ignored --test-threads=1"]
 fn everything() {
     #[cfg(feature = "high-dpi")]
+    #[allow(deprecated)]
     {
         unsafe {
             crate::win32::high_dpi::set_dpi_awareness();
