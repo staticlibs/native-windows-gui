@@ -1,7 +1,16 @@
 use crate::controls::ControlHandle;
-use super::base_helper::{to_utf16};
+use super::base_helper::{from_utf16, get_system_error, to_utf16};
+use winapi::shared::windef::HWND;
 use winapi::um::winuser::{CF_BITMAP, CF_TEXT, CF_UNICODETEXT};
 use winapi::um::winnt::HANDLE;
+use winapi::ctypes::c_void;
+use crate::NwgError;
+use std::{mem, ptr, thread, time::Duration};
+
+
+/// Another application can have the clipboard open, usually for a few milliseconds
+const OPEN_ATTEMPTS: u32 = 10;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 
 #[derive(Copy, Clone)]
@@ -42,16 +51,23 @@ impl ClipboardFormat {
 
 /// Wrapper over a clipboard global allocation handle.
 /// This value should be released with `release` or dropped before closing the clipboard.
-pub struct ClipboardData(HANDLE);
+pub struct ClipboardData {
+    handle: HANDLE,
+    data: *const c_void
+}
 
 impl ClipboardData {
-    pub unsafe fn cast<D: Copy>(&self) -> *const D { self.0 as *const D }
+    pub unsafe fn cast<D: Copy>(&self) -> *const D { self.data as *const D }
+
+    /// Size of the data in bytes. It can be larger than the size requested by the application that set the data.
+    pub fn len(&self) -> usize { unsafe { ::winapi::um::winbase::GlobalSize(self.handle) as usize } }
+
     pub fn release(self) { /* See drop implementation */ }
 }
 
 impl Drop for ClipboardData {
     fn drop(&mut self) {
-        unsafe { ::winapi::um::winbase::GlobalUnlock(self.0); }
+        unsafe { ::winapi::um::winbase::GlobalUnlock(self.handle); }
     }
 }
 
@@ -150,70 +166,48 @@ impl Clipboard {
         Fill the clipboard with the selected text.
         The data use the `ClipboardFormat::UnicodeText` format.
 
-        This is a high level function that handles `open` and `close`
+        This is a high level function that handles `open` and `close`.
+        Does nothing if the clipboard is in use by another application. Use `try_set_data_text` to get the error.
     */
     pub fn set_data_text<'a, C: Into<ControlHandle>>(handle: C, text: &'a str) {
-        use winapi::um::winuser::SetClipboardData;
-        use winapi::um::stringapiset::MultiByteToWideChar;
-        use winapi::um::winnls::CP_UTF8;
-        use winapi::shared::basetsd::SIZE_T;
-        use winapi::um::winbase::{GlobalAlloc, GlobalLock, GlobalFree, GlobalUnlock, GMEM_MOVEABLE};
-        use core::{mem, ptr};
+        let _ = Clipboard::try_set_data_text(handle, text);
+    }
 
-        let size = unsafe {
-            MultiByteToWideChar(CP_UTF8, 0, text.as_ptr() as *const _, text.len() as _, ptr::null_mut(), 0)
-        };
+    /**
+        Same as `set_data_text`, but returns an error if the text was not copied.
+    */
+    pub fn try_set_data_text<'a, C: Into<ControlHandle>>(handle: C, text: &'a str) -> Result<(), NwgError> {
+        let text = to_utf16(text);
 
-        if size == 0 {
-            return;
-        }
-
-        let alloc_size = (mem::size_of::<u16>() * (size as usize + 1)) as SIZE_T;
-        let alloc = unsafe { GlobalAlloc(GMEM_MOVEABLE, alloc_size) };
-
-        unsafe {
-            let locked_ptr = GlobalLock(alloc) as *mut u16;
-            assert!(!locked_ptr.is_null());
-            MultiByteToWideChar(CP_UTF8, 0, text.as_ptr() as *const _, text.len() as _, locked_ptr, size);
-            ptr::write(locked_ptr.offset(size as isize), 0);
-            GlobalUnlock(alloc);
-        }
-
-        Clipboard::open(handle);
+        Clipboard::try_open(handle)?;
         Clipboard::empty();
-
-        unsafe {
-            if SetClipboardData(CF_UNICODETEXT, alloc as _).is_null() {
-                GlobalFree(alloc);
-            }
-        }
-
+        let result = unsafe { set_raw_data(CF_UNICODETEXT, text.as_ptr(), text.len()) };
         Clipboard::close();
+
+        result
     }
 
     /**
         Return the current text value in the clipboard (if there is one).
         This function will return the text if the clipboard has either the `UnicodeText` format or the `Text` format.
 
-        If the clipboard do not have a text format OR the text data is not a valid utf-8 sequence, this function will return `None`.
+        If the clipboard does not have a text format, if it is in use by another application or if the text is not valid, this function will return `None`.
     */
     pub fn data_text<C: Into<ControlHandle>>(handle: C) -> Option<String> {
         use ClipboardFormat::*;
-        let mut data = None;
 
-        Clipboard::open(handle);
+        Clipboard::try_open(handle).ok()?;
 
-        unsafe {
+        // The formats can be listed and still fail to load, because their owner creates the data on demand
+        let data = unsafe {
             if Clipboard::has_format(UnicodeText) {
-                let handle = Clipboard::data_handle(UnicodeText).unwrap();
-                data = from_wide_ptr(handle.cast());
-                handle.release();
+                Clipboard::data_handle(UnicodeText).and_then(|handle| from_wide_ptr(handle.cast(), handle.len()))
             } else if Clipboard::has_format(Text) {
-                let handle = Clipboard::data_handle(Text).unwrap();
-                data = from_ptr(handle.cast());
-                handle.release();
+                Clipboard::data_handle(Text).and_then(|handle| from_ptr(handle.cast(), handle.len()))
+            } else {
+                None
             }
-        }
+        };
 
         Clipboard::close();
 
@@ -223,13 +217,10 @@ impl Clipboard {
     /**
         Remove the current data in the clipboard
     */
-    pub fn clear<C: Into<ControlHandle>>() {
-        use winapi::um::winuser::{OpenClipboard, EmptyClipboard, CloseClipboard};
-        use std::ptr;
-        unsafe {
-            OpenClipboard(ptr::null_mut());
-            EmptyClipboard();
-            CloseClipboard();
+    pub fn clear() {
+        if open_clipboard(ptr::null_mut()).is_ok() {
+            Clipboard::empty();
+            Clipboard::close();
         }
     }
 
@@ -241,11 +232,18 @@ impl Clipboard {
             handle: A window control that will be identified as the current "owner" of the clipboard
 
         This function will panic if the control is not HWND based.
+        It does not report if the clipboard is in use by another application, use `try_open` for that.
     */
     pub fn open<C: Into<ControlHandle>>(handle: C) {
-        use winapi::um::winuser::OpenClipboard;
-        let handle = handle.into().hwnd().expect("Control should be a window");
-        unsafe { OpenClipboard(handle); }
+        let _ = Clipboard::try_open(handle);
+    }
+
+    /**
+        Same as `open`, but returns an error if the clipboard could not be opened. In this case `close` must not be called.
+        If another application has the clipboard open, this function tries again for about 100 milliseconds.
+    */
+    pub fn try_open<C: Into<ControlHandle>>(handle: C) -> Result<(), NwgError> {
+        open_clipboard(handle.into().hwnd().expect("Control should be a window"))
     }
 
     /**
@@ -262,21 +260,7 @@ impl Clipboard {
         * Note 2: When copying text, the null byte must be included.
     */
     pub unsafe fn set_data<D: Copy>(fmt: ClipboardFormat, data: *const D, count: usize) {
-        use winapi::um::winuser::SetClipboardData;
-        use winapi::um::winbase::{GlobalAlloc, GlobalLock, GlobalFree, GlobalUnlock, GMEM_MOVEABLE};
-        use winapi::shared::basetsd::SIZE_T;
-        use std::{mem, ptr};
-
-        let fmt = fmt.into_raw();
-        let alloc_size = (mem::size_of::<D>() * count) as SIZE_T;
-        let alloc = GlobalAlloc(GMEM_MOVEABLE, alloc_size);
-
-        ptr::copy_nonoverlapping(data, GlobalLock(alloc) as *mut D, count);
-        GlobalUnlock(alloc);
-
-        if SetClipboardData(fmt, alloc as HANDLE).is_null() {
-            GlobalFree(alloc);
-        }
+        let _ = set_raw_data(fmt.into_raw(), data, count);
     }
 
     /**
@@ -295,24 +279,15 @@ impl Clipboard {
 
         The clipboard must be open when calling this function.
 
-        If no data is found with the selected clipboard format, `None` is returned.
+        If no data is found with the selected clipboard format, or if it is smaller than `D`, `None` is returned.
     */
     pub unsafe fn data<D: Copy>(fmt: ClipboardFormat) -> Option<D> {
-        use winapi::um::winuser::GetClipboardData;
-        use winapi::um::winbase::{GlobalLock, GlobalUnlock};
-        use std::{ptr, mem};
-
-        let fmt = fmt.into_raw();
-        let handle = GetClipboardData(fmt);
-        if handle.is_null() {
+        let handle = Clipboard::data_handle(fmt)?;
+        if handle.len() < mem::size_of::<D>() {
             return None;
         }
 
-        let mut data = mem::zeroed();
-        ptr::copy_nonoverlapping(GlobalLock(handle) as *const D, &mut data, 1);
-        GlobalUnlock(handle);
-
-        Some(data)
+        Some(ptr::read_unaligned(handle.cast()))
     }
 
     /**
@@ -329,9 +304,14 @@ impl Clipboard {
 
         let fmt = fmt.into_raw();
         let handle = GetClipboardData(fmt);
-        match handle.is_null() {
+        if handle.is_null() {
+            return None;
+        }
+
+        let data = GlobalLock(handle);
+        match data.is_null() {
             true => None,
-            false => Some(ClipboardData(GlobalLock(handle)))
+            false => Some(ClipboardData { handle, data })
         }
     }
 
@@ -365,43 +345,73 @@ impl Clipboard {
     /**
         Return the handle of the window that owns the clipboard
     */
-    pub fn ownder() -> ControlHandle {
+    pub fn owner() -> ControlHandle {
         let handle = unsafe { ::winapi::um::winuser::GetClipboardOwner() };
         ControlHandle::Hwnd(handle)
     }
 
+    /// Old name of `owner`
+    pub fn ownder() -> ControlHandle {
+        Clipboard::owner()
+    }
+
 }
 
 
-unsafe fn from_wide_ptr(ptr: *const u16) -> Option<String> {
-    use std::slice::from_raw_parts;
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
+fn open_clipboard(owner: HWND) -> Result<(), NwgError> {
+    use winapi::um::winuser::OpenClipboard;
 
-    let mut length: isize = 0;
-    while *&*ptr.offset(length) != 0 {
-        length += 1;
+    for attempt in 0..OPEN_ATTEMPTS {
+        if attempt > 0 {
+            thread::sleep(OPEN_RETRY_DELAY);
+        }
+
+        if unsafe { OpenClipboard(owner) } != 0 {
+            return Ok(());
+        }
     }
 
-    let array: &[u16] = from_raw_parts(ptr, length as usize);
-
-    OsString::from_wide(&array)
-        .into_string()
-        .ok()
+    let (code, message) = unsafe { get_system_error() };
+    Err(NwgError::resource_create(format!("Failed to open the clipboard: {} ({})", message.trim_end(), code)))
 }
 
-unsafe fn from_ptr(ptr: *const u8) -> Option<String> {
-    use std::slice::from_raw_parts;
-    use std::str;
+/// Copy the data in a new global allocation and give it to the clipboard
+unsafe fn set_raw_data<D: Copy>(fmt: u32, data: *const D, count: usize) -> Result<(), NwgError> {
+    use winapi::um::winuser::SetClipboardData;
+    use winapi::um::winbase::{GlobalAlloc, GlobalLock, GlobalFree, GlobalUnlock, GMEM_MOVEABLE};
 
-    let mut length: isize = 0;
-    while *&*ptr.offset(length) != 0 {
-        length += 1;
+    let alloc = GlobalAlloc(GMEM_MOVEABLE, mem::size_of::<D>() * count);
+    if alloc.is_null() {
+        return Err(NwgError::resource_create("Failed to allocate the clipboard data"));
     }
 
-    let array: &[u8] = from_raw_parts(ptr, length as usize);
+    let locked = GlobalLock(alloc) as *mut D;
+    if !locked.is_null() {
+        ptr::copy_nonoverlapping(data, locked, count);
+        GlobalUnlock(alloc);
 
-    str::from_utf8(array)
+        // The clipboard owns the memory if this succeeds
+        if !SetClipboardData(fmt, alloc as HANDLE).is_null() {
+            return Ok(());
+        }
+    }
+
+    let (code, message) = get_system_error();
+    GlobalFree(alloc);
+    Err(NwgError::resource_create(format!("Failed to set the clipboard data: {} ({})", message.trim_end(), code)))
+}
+
+/// Read a text that ends at the first null character or at the end of the data
+unsafe fn from_wide_ptr(ptr: *const u16, size: usize) -> Option<String> {
+    let array: &[u16] = std::slice::from_raw_parts(ptr, size / mem::size_of::<u16>());
+    Some(from_utf16(array))
+}
+
+unsafe fn from_ptr(ptr: *const u8, size: usize) -> Option<String> {
+    let array: &[u8] = std::slice::from_raw_parts(ptr, size);
+    let length = array.iter().position(|&c| c == 0).unwrap_or(size);
+
+    std::str::from_utf8(&array[..length])
         .map(|s| s.into())
         .ok()
 }
