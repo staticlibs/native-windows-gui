@@ -10,7 +10,7 @@ edition = "2018"
 native-windows-gui = {path="../..", features=["extern-canvas", "animation-timer", "cursor", "notice", "status-bar"]}
 native-windows-derive = {path="../../../native-windows-derive"}
 glutin = "0.21"
-gl = "0.6"
+gl = "0.14"
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["winuser", "psapi", "processthreadsapi", "synchapi"] }

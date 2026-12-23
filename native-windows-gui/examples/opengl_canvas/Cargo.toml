@@ -7,4 +7,4 @@ edition = "2018"
 [dependencies]
 native-windows-gui = {path = "../../", features = ["extern-canvas", "color-dialog"]}
 glutin = "0.21"
-gl = "0.6"
+gl = "0.14"
