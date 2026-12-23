@@ -201,6 +201,7 @@ pub unsafe fn set_window_font(handle: HWND, font_handle: Option<HFONT>, redraw: 
     let font_handle = font_handle.unwrap_or(ptr::null_mut());
 
     SendMessageW(handle, WM_SETFONT, font_handle as WPARAM, redraw as LPARAM);
+    super::fonts::font_assigned(handle, font_handle);
 }
 
 

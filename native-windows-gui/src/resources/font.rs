@@ -8,12 +8,8 @@ use std::ptr;
 use std::sync::Mutex;
 
 
-lazy_static! {
-    /// Default font to use when creating controls. Set using `Font::set_global_default` && get using `Font::global_default()`
-    static ref DEFAULT_FONT: Mutex<Option<Font>> = {
-        Mutex::new(None)
-    };
-}
+/// Default font to use when creating controls. Set using `Font::set_global_default` && get using `Font::global_default()`
+static DEFAULT_FONT: Mutex<Option<Font>> = Mutex::new(None);
 
 pub struct MemFont(pub HANDLE);
 
@@ -83,13 +79,23 @@ fn build_font() -> nwg::Font {
 
 ```
 
+The system font is deleted when the value is dropped and the controls that use it are destroyed. So it's fine to drop a font after it was
+passed to a control. Values returned by the `font` method of the controls and by `Font::global_default` only borrow the system font.
 */
-#[derive(PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub struct Font {
-    pub handle: HFONT
+    pub handle: HFONT,
+    pub(crate) owned: bool
 }
 
 impl Font {
+
+    /// Wrap an existing system font. If `owned` is true, the font is deleted when the value is dropped.
+    ///
+    /// The handle must be a valid font handle. An owned handle must not be deleted by anything else.
+    pub unsafe fn from_handle(handle: HFONT, owned: bool) -> Font {
+        Font { handle, owned }
+    }
 
     pub fn builder<'a>() -> FontBuilder<'a> {
         FontBuilder::new() 
@@ -120,7 +126,7 @@ impl Font {
         DEFAULT_FONT.lock()
             .unwrap()
             .as_ref()
-            .map(|f| Font { handle: f.handle } )
+            .map(|f| Font { handle: f.handle, owned: false } )
     }
 
     /** 
@@ -227,7 +233,27 @@ impl Font {
 impl Default for Font {
 
     fn default() -> Font {
-        Font { handle: ptr::null_mut() }
+        Font { handle: ptr::null_mut(), owned: false }
+    }
+
+}
+
+impl PartialEq for Font {
+
+    fn eq(&self, other: &Self) -> bool {
+        self.handle == other.handle
+    }
+
+}
+
+impl Eq for Font {}
+
+impl Drop for Font {
+
+    fn drop(&mut self) {
+        if self.owned && !self.handle.is_null() {
+            crate::win32::fonts::font_dropped(self.handle);
+        }
     }
 
 }
@@ -278,14 +304,14 @@ impl<'a> FontBuilder<'a> {
     }
 
     pub fn build(self, font: &mut Font) -> Result<(), NwgError> {
-        
-
-        font.handle = unsafe { rh::build_font(
+        let handle = unsafe { rh::build_font(
             self.size.unwrap_or(0),
             self.weight,
             [false, false, false],
             self.family
         ) }?;
+
+        *font = Font { handle, owned: true };
 
         Ok(())
     }

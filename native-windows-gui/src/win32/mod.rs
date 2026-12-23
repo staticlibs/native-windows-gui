@@ -6,6 +6,7 @@ pub(crate) mod subclass;
 pub(crate) mod panics;
 pub(crate) mod message_box;
 pub(crate) mod high_dpi;
+pub(crate) mod fonts;
 pub(crate) mod monitor;
 
 #[cfg(feature = "menu")]

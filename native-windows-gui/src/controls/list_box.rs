@@ -369,7 +369,7 @@ impl<D: Display+Default> ListBox<D> {
         if font_handle.is_null() {
             None
         } else {
-            Some(Font { handle: font_handle })
+            Some(Font { handle: font_handle, owned: false })
         }
     }
 
