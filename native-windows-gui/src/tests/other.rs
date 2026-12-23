@@ -95,6 +95,7 @@ fn test_stuff(_t: &OtherTests) {
 
 /// Just some scaffolding if I ever want to add new specific tests
 #[test]
+#[ignore = "opens windows and waits for a person: cargo test -- --ignored --test-threads=1"]
 #[allow(unused)]
 fn other_tests() {
     init().expect("Failed to init Native Windows GUI");

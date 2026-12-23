@@ -185,6 +185,7 @@ fn close() {
 }
 
 #[test]
+#[ignore = "opens windows and waits for a person: cargo test -- --ignored --test-threads=1"]
 fn everything() {
     #[cfg(feature = "high-dpi")]
     {
