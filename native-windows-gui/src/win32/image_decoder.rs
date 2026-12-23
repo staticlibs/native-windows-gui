@@ -111,7 +111,7 @@ pub unsafe fn create_bitmap_from_wic(image: &ImageData) -> Result<Bitmap, NwgErr
         biSize: mem::size_of::<BITMAPINFOHEADER>() as DWORD,
         biWidth: width as LONG, biHeight: -(height as LONG),
         biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
-        biSizeImage: (width * height * 3) as u32,
+        biSizeImage: (width * height * 4) as u32,
         biXPelsPerMeter: 0, biYPelsPerMeter: 0,
         biClrUsed: 0, biClrImportant: 0
     };
@@ -129,6 +129,7 @@ pub unsafe fn create_bitmap_from_wic(image: &ImageData) -> Result<Bitmap, NwgErr
     ReleaseDC(ptr::null_mut(), screen_dc);
 
     if bitmap.is_null() {
+        (&*converted).Release();
         return Err(NwgError::image_decoder(hr, "Could not create a bitmap"));
     }
 
@@ -136,13 +137,12 @@ pub unsafe fn create_bitmap_from_wic(image: &ImageData) -> Result<Bitmap, NwgErr
     let stride = width * 4;
     let bitmap_size = width * height * 4;
     let hr = (&*converted).CopyPixels(ptr::null(), stride, bitmap_size, bits as *mut u8);
+    (&*converted).Release();
+
     if hr != S_OK {
         DeleteObject(bitmap as _);
         return Err(NwgError::image_decoder(hr, "Could not write to bitmap"));
     }
-
-    // Free up the converted image
-    (&*converted).Release();
 
     Ok(
         Bitmap {
@@ -165,6 +165,7 @@ pub unsafe fn resize_bitmap(fact: &IWICImagingFactory, image: &ImageData, new_si
     let image_source = image.frame as *const IWICBitmapSource;
     let result = (&*scaler).Initialize(image_source, w, h, WICBitmapInterpolationModeCubic);
     if result != S_OK {
+        (&*scaler).Release();
         return Err(NwgError::image_decoder(result, "Could not initialize bitmap scaler"));
     }
 

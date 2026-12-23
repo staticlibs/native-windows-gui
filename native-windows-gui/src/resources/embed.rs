@@ -76,8 +76,14 @@ impl RawResource {
         self.lock()
     }
 
-    /// Return the resource data as a byte slice. This is equivalent to using `slice::from_raw_parts_mut`
-    pub unsafe fn as_mut_slice(&self) -> &mut [u8] {
+    /// Return the resource data as a read only byte slice.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        std::slice::from_raw_parts(self.lock() as *const u8, self.len())
+    }
+
+    /// Return the resource data as a byte slice. This is equivalent to using `slice::from_raw_parts_mut`.
+    /// Windows maps resources in read-only memory: writing in the slice crashes unless the memory was unprotected.
+    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
         std::slice::from_raw_parts_mut(self.lock() as *mut u8, self.len())
     }
 
@@ -208,15 +214,9 @@ impl EmbedResource {
         match self.raw(id, RawResourceType::Other("Image")) {
             None => None,
             Some(raw) => {
-                let src = unsafe { raw.as_mut_slice() };
+                let src = unsafe { raw.as_slice() };
                 let handle = unsafe { rh::build_image_decoder_from_memory(src, size) };
-                match handle {
-                    Ok(handle) => Some(Bitmap { handle, owned: true }),
-                    Err(e) => {
-                        println!("{:?}", e);
-                        None
-                    }
-                }
+                handle.ok().map(|handle| Bitmap { handle, owned: true })
             }
         }
     }

@@ -87,8 +87,14 @@ impl ImageDecoder {
 
     /**
         Resize an image, returning the new resized image. The pixel format might change.
+
+        If the image decoder was not initialized, this method panics
     */
     pub fn resize_image(&self, image: &ImageData, new_size: [u32;2]) -> Result<ImageData, NwgError> {
+        if self.factory.is_null() {
+            panic!("ImageDecoder is not yet bound to a winapi object");
+        }
+
         unsafe { img::resize_bitmap(&*self.factory, image, new_size) }
     }
 

@@ -224,10 +224,8 @@ pub unsafe fn build_oem_image(
 */
 #[cfg(not(feature="image-decoder"))]
 pub unsafe fn bitmap_from_memory(source: &[u8]) -> Result<HANDLE, NwgError> {
-    use winapi::um::wingdi::{CreateCompatibleBitmap, CreateCompatibleDC, SetDIBits, BITMAPFILEHEADER, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, BI_RGB, RGBQUAD};
-    use winapi::shared::{ntdef::LONG, minwindef::DWORD};
+    use winapi::um::wingdi::{CreateCompatibleBitmap, DeleteObject, SetDIBits, BITMAPFILEHEADER, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, BI_RGB};
     use winapi::um::winuser::{GetDC, ReleaseDC};
-    use winapi::ctypes::c_void;
 
     // Check the header size requirement
     let fheader_size = mem::size_of::<BITMAPFILEHEADER>();
@@ -238,44 +236,47 @@ pub unsafe fn bitmap_from_memory(source: &[u8]) -> Result<HANDLE, NwgError> {
         return Err(NwgError::ResourceCreationError(msg));
     }
 
-    // Read the bitmap file header
-    let src: *const u8 = source.as_ptr();
-    let fheader_ptr = src as *const BITMAPFILEHEADER;
-    let fheader: BITMAPFILEHEADER = ptr::read( fheader_ptr );
+    // The headers are not aligned in the source
+    let fheader = ptr::read_unaligned(source.as_ptr() as *const BITMAPFILEHEADER);
+    let iheader = ptr::read_unaligned(source.as_ptr().add(fheader_size) as *const BITMAPINFOHEADER);
 
-    // Read the bitmap info header
-    let iheader_ptr = src.offset(fheader_size as isize) as *const BITMAPINFOHEADER;
-    let iheader: BITMAPINFOHEADER = ptr::read( iheader_ptr );
+    let pixels_offset = fheader.bfOffBits as usize;
+    let (width, height) = (iheader.biWidth, iheader.biHeight.unsigned_abs());
 
-    let (w, h) = (iheader.biWidth, iheader.biHeight);
-
-    let screen_dc = GetDC(ptr::null_mut());
-    let hdc = CreateCompatibleDC(screen_dc);
-    let bitmap = CreateCompatibleBitmap(screen_dc, w, h);
-    ReleaseDC(ptr::null_mut(), screen_dc);
-
-    let header = BITMAPINFOHEADER {
-        biSize: mem::size_of::<BITMAPINFOHEADER>() as DWORD,
-        biWidth: w as LONG, biHeight: h as LONG, 
-        biPlanes: 1, biBitCount: 24, biCompression: BI_RGB,
-        biSizeImage: (w * h * 3) as u32,
-        biXPelsPerMeter: 0, biYPelsPerMeter: 0,
-        biClrUsed: 0, biClrImportant: 0
+    // Compressed formats have their size in the header
+    let pixels_size = match iheader.biCompression {
+        BI_RGB => ((width.max(0) as usize).saturating_mul(iheader.biBitCount as usize).saturating_add(31) / 32 * 4).saturating_mul(height as usize),
+        _ => iheader.biSizeImage as usize
     };
 
-    let quad = RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 };
-    let info = BITMAPINFO {
-        bmiHeader: header,
-        bmiColors: [quad],
-    };
-
-    let data_ptr = source.as_ptr().offset(fheader.bfOffBits as isize) as *const c_void;
-    if 0 == SetDIBits(hdc, bitmap, 0, h as u32, data_ptr, &info, DIB_RGB_COLORS) {
-        let msg = "SetDIBits failed.".to_string();
-        return Err(NwgError::ResourceCreationError(msg));
+    let valid = fheader.bfType == 0x4D42 && width > 0 && height > 0 && height <= i32::MAX as u32
+        && pixels_offset >= header_size && pixels_offset <= source.len() && pixels_size <= source.len() - pixels_offset;
+    if !valid {
+        return Err(NwgError::resource_create("Invalid source. The data is not a bitmap or it is truncated."));
     }
 
-    return Ok(bitmap as HANDLE);
+    // The color table is between the header and the pixels. Reserve space for a full one.
+    let info_bytes = &source[fheader_size..pixels_offset];
+    let mut info: Vec<u32> = vec![0; info_bytes.len().max(iheader_size + 256 * 4) / 4 + 1];
+    ptr::copy_nonoverlapping(info_bytes.as_ptr(), info.as_mut_ptr() as *mut u8, info_bytes.len());
+
+    let screen_dc = GetDC(ptr::null_mut());
+    let bitmap = CreateCompatibleBitmap(screen_dc, width, height as i32);
+    let lines = match bitmap.is_null() {
+        true => 0,
+        false => SetDIBits(screen_dc, bitmap, 0, height, source[pixels_offset..].as_ptr() as _, info.as_ptr() as *const BITMAPINFO, DIB_RGB_COLORS)
+    };
+    ReleaseDC(ptr::null_mut(), screen_dc);
+
+    if lines == 0 {
+        if !bitmap.is_null() {
+            DeleteObject(bitmap as _);
+        }
+
+        return Err(NwgError::resource_create("Failed to create a bitmap from the source"));
+    }
+
+    Ok(bitmap as HANDLE)
 }
 
 /** 
@@ -313,6 +314,8 @@ pub unsafe fn icon_from_memory(src: &[u8], strict: bool, size: Option<(u32, u32)
     };
 
     let icon = CreateIconIndirect(&mut icon_info);
+    DeleteObject(color_bmp);
+
     match icon.is_null() {
         true => match strict {
             true => Err(NwgError::resource_create("Failed to create icon from source")),
@@ -321,10 +324,7 @@ pub unsafe fn icon_from_memory(src: &[u8], strict: bool, size: Option<(u32, u32)
                 Ok(LoadImageW(ptr::null_mut(), dr, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE|LR_SHARED))
             }
         },
-        false => {
-            DeleteObject(color_bmp);
-            Ok(icon as _)
-        }
+        false => Ok(icon as _)
     }
 }
 
