@@ -690,12 +690,16 @@ impl<'a> DrawingBackend for &'a PlottersBackend {
 
             write.CreateTextLayout (
                 text.as_ptr(),
-                text.len() as _,
+                (text.len() - 1) as _,
                 text_format,
                 1000.0,
                 1000.0,
                 &mut layout,
             );
+
+            if layout.is_null() {
+                return Err(DrawingErrorKind::DrawingError(PlottersError::Unknown));
+            }
 
             let layout = &*layout;
             let mut metrics: DWRITE_TEXT_METRICS = mem::zeroed();
@@ -750,7 +754,6 @@ unsafe fn build_render_target(hwnd: HWND, factory: &mut ID2D1Factory) -> Result<
 
     let mut render_target: *mut ID2D1HwndRenderTarget = ptr::null_mut();
     if factory.CreateHwndRenderTarget(&render_props, &hwnd_render_props, &mut render_target) != S_OK {
-        factory.Release();
         Err(PlottersError::RendererInit("Failed to create the direct2D render target".into()))
     } else {
         Ok(Target {
@@ -813,7 +816,7 @@ unsafe fn build_renderer(handle: HWND) -> Result<PlottersBackend, PlottersError>
         (&mut write_factory as *mut *mut IDWriteFactory) as _
     );
     if result != S_OK {
-        return Err(PlottersError::RendererInit("Failed to create the direct2D factory".into()));
+        return Err(PlottersError::RendererInit("Failed to create the DirectWrite factory".into()));
     }
 
     // Build the factory
