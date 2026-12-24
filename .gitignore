@@ -7,3 +7,7 @@ docs/native-windows-docs/tmp.*
 
 # Exclude intellijank
 .idea
+
+/.local
+/AGENTS.md
+/CLAUDE.md
