@@ -217,6 +217,127 @@ fn placeholder_text_has_no_null_characters() {
     assert_eq!(input.placeholder_text(2), "Na");
 }
 
+/// Return the space above and below the text of a text input
+fn text_margins(input: &nwg::TextInput) -> (i32, i32) {
+    use winapi::shared::windef::{POINT, RECT};
+    use winapi::um::wingdi::{GetTextMetricsW, SelectObject, TEXTMETRICW};
+
+    unsafe {
+        let handle = hwnd(input);
+        let (mut window, mut text): (RECT, RECT) = std::mem::zeroed();
+        GetWindowRect(handle, &mut window);
+        send(input, EM_GETRECT as u32, 0, &mut text as *mut RECT as isize);
+        let mut origin = POINT { x: 0, y: text.top };
+        ClientToScreen(handle, &mut origin);
+
+        let mut metrics: TEXTMETRICW = std::mem::zeroed();
+        let dc = GetDC(handle);
+        let old = SelectObject(dc, send(input, WM_GETFONT, 0, 0) as _);
+        GetTextMetricsW(dc, &mut metrics);
+        SelectObject(dc, old);
+        ReleaseDC(handle, dc);
+
+        (origin.y - window.top, window.bottom - origin.y - metrics.tmHeight)
+    }
+}
+
+/// Print the control and return the colors of a column that has no text
+fn column(input: &nwg::TextInput) -> Vec<u32> {
+    use winapi::um::wingdi::*;
+
+    let (width, height) = input.size();
+    unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, width as i32, height as i32);
+        let old = SelectObject(dc, bitmap as _);
+        send(input, WM_PRINT, dc as usize, (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND) as isize);
+        let colors = (0..height as i32).map(|y| GetPixel(dc, width as i32 - 10, y)).collect();
+        SelectObject(dc, old);
+        DeleteObject(bitmap as _);
+        DeleteDC(dc);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        colors
+    }
+}
+
+#[test]
+fn text_is_centered_vertically() {
+    let w = window();
+    for ex_flags in [0, WS_EX_CLIENTEDGE, WS_EX_STATICEDGE] {
+        for font_size in [14, 18, 24] {
+            let mut font = nwg::Font::default();
+            nwg::Font::builder().size(font_size).family("Segoe UI").build(&mut font).unwrap();
+            let mut input = nwg::TextInput::default();
+            nwg::TextInput::builder().parent(&w).font(Some(&font)).ex_flags(ex_flags).size((100, 35)).build(&mut input).unwrap();
+
+            for height in [35, 36, 50, 100, 40] {
+                input.set_size(100, height);
+                assert_eq!(input.size(), (100, height));
+                let (above, below) = text_margins(&input);
+                assert!(above > 0 && (above - below).abs() <= 1,
+                    "ex_flags {:#x}, font {}, height {}: {} above, {} below", ex_flags, font_size, height, above, below);
+            }
+        }
+    }
+}
+
+#[test]
+fn text_stays_centered_with_another_font() {
+    let w = window();
+    let input = text_input(&w);
+    input.set_size(100, 60);
+
+    let mut font = nwg::Font::default();
+    nwg::Font::builder().size(40).family("Segoe UI").build(&mut font).unwrap();
+    input.set_font(Some(&font));
+
+    let (above, below) = text_margins(&input);
+    assert!(above > 0 && (above - below).abs() <= 1, "{} above, {} below", above, below);
+}
+
+#[test]
+fn margins_of_text_input_look_like_the_text_area() {
+    let w = window();
+    let input = text_input(&w);
+    input.set_size(100, 40);
+
+    let (frame, white, gray) = unsafe { (GetSysColor(COLOR_WINDOWFRAME), GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_BTNFACE)) };
+    let expected = |background| {
+        let mut colors = vec![background; 40];
+        colors[0] = frame;
+        colors[39] = frame;
+        colors
+    };
+
+    assert_eq!(column(&input), expected(white));
+    input.set_readonly(true);
+    assert_eq!(column(&input), expected(gray));
+    input.set_readonly(false);
+    assert_eq!(column(&input), expected(white));
+    input.set_enabled(false);
+    assert_eq!(column(&input), expected(gray));
+}
+
+#[test]
+fn margins_of_text_input_can_be_clicked() {
+    use winapi::shared::windef::RECT;
+
+    let w = window();
+    let input = text_input(&w);
+    input.set_size(100, 60);
+
+    let rect = unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd(&input), &mut rect);
+        rect
+    };
+    for y in [rect.top + 3, (rect.top + rect.bottom) / 2, rect.bottom - 3] {
+        let point = (y as isize) << 16 | ((rect.left + 50) as isize & 0xffff);
+        assert_eq!(send(&input, WM_NCHITTEST, 0, point), HTCLIENT as isize);
+    }
+}
+
 #[test]
 fn dropped_font_stays_usable_in_controls() {
     use winapi::um::wingdi::{GetObjectType, OBJ_FONT};

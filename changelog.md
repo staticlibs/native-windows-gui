@@ -18,6 +18,8 @@ Fixes
 * Lists of `ComboBox` have a scroll bar
 * System images are not destroyed
 * Fix a crash in `Plotters` when Direct2D is not available
+* Text of `TextInput` is centered vertically, also after `set_font`. The margins have the color of the control and can be clicked
+* `TextInput::size` returns the size that was set, not the one of the client area
 
 Added
 * `Clipboard::try_open`, `try_set_data_text`, `owner`, `ClipboardData::len`

@@ -1,5 +1,5 @@
 use winapi::shared::{
-    windef::HBRUSH,
+    windef::{HBRUSH, HDC, HWND, POINT, RECT},
     minwindef::{UINT, WPARAM, LPARAM}
 };
 use winapi::um::{
@@ -7,12 +7,13 @@ use winapi::um::{
     wingdi::DeleteObject,
 };
 use crate::win32::window_helper as wh; 
+use crate::win32::high_dpi;
 use crate::win32::base_helper::{check_hwnd, from_utf16, to_utf16};
 use crate::{Font, NwgError, HTextAlign, RawEventHandler};
 use super::{ControlBase, ControlHandle};
 use std::cell::RefCell;
 use std::ops::Range;
-use std::char;
+use std::{char, mem};
 
 const NOT_BOUND: &'static str = "TextInput is not yet bound to a winapi object";
 const BAD_HANDLE: &'static str = "INTERNAL ERROR: TextInput handle is not HWND!";
@@ -274,7 +275,13 @@ impl TextInput {
     /// Return the size of the button in the parent window
     pub fn size(&self) -> (u32, u32) {
         let handle = check_hwnd(&self.handle, NOT_BOUND, BAD_HANDLE);
-        unsafe { wh::get_window_size(handle) }
+        // The client area is smaller than the control, see `hook_non_client_size`
+        unsafe {
+            let mut window: RECT = mem::zeroed();
+            winapi::um::winuser::GetWindowRect(handle, &mut window);
+            let (width, height) = high_dpi::physical_to_logical(window.right - window.left, window.bottom - window.top);
+            (width as u32, height as u32)
+        }
     }
 
     /// Set the size of the button in the parent window
@@ -347,110 +354,193 @@ impl TextInput {
         WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | WS_CHILD
     }
 
-    /// Center the text vertically. Can't believe that must be manually hacked in.
+    /**
+        Center the text vertically. The edit control always draws it at the top of the client area, so the area is made
+        only as high as the text needs and is put into the middle of the control.
+
+        The control draws a flat border at the edges of its client area. The top and bottom lines of it are erased, and
+        are painted at the edges of the control together with the margins.
+    */
     fn hook_non_client_size(&mut self, bg: Option<[u8; 3]>) {
         use crate::bind_raw_event_handler_inner;
-        use winapi::shared::windef::{HGDIOBJ, RECT, POINT};
-        use winapi::um::winuser::{WM_NCCALCSIZE, WM_NCPAINT, WM_SIZE, DT_CALCRECT, DT_LEFT, NCCALCSIZE_PARAMS, COLOR_WINDOW,};
-        use winapi::um::winuser::{SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOMOVE, SWP_FRAMECHANGED};
-        use winapi::um::winuser::{GetDC, DrawTextW, ReleaseDC, GetClientRect, GetWindowRect, FillRect, ScreenToClient, SetWindowPos};
-        use winapi::um::wingdi::{SelectObject, CreateSolidBrush, RGB};
-        use std::{mem, ptr};
+        use crate::win32::subclass::def_subclass_proc;
+        use winapi::um::winuser::{WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_PRINT, WM_PRINTCLIENT, WM_ENABLE, WM_SETFONT};
+        use winapi::um::winuser::{EM_SETREADONLY, HTNOWHERE, HTBORDER, HTCLIENT, PRF_NONCLIENT, RDW_FRAME, RDW_INVALIDATE};
+        use winapi::um::winuser::{SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE, SWP_FRAMECHANGED};
+        use winapi::um::winuser::{GetDC, GetWindowDC, ReleaseDC, RedrawWindow, SetWindowPos};
+        use winapi::um::wingdi::{CreateSolidBrush, RGB};
+        use std::ptr;
+
+        const SET_READONLY: UINT = EM_SETREADONLY as UINT;
 
         if self.handle.blank() { panic!("{}", NOT_BOUND); }
         self.handle.hwnd().expect(BAD_HANDLE);
 
-        let brush = match bg {
-            Some(c) => {
-                let b = unsafe { CreateSolidBrush(RGB(c[0], c[1], c[2])) };
-                self.background_brush = Some(b);
-                b
-            },
-            None => COLOR_WINDOW as HBRUSH
-        };
+        let brush = bg.map(|c| unsafe { CreateSolidBrush(RGB(c[0], c[1], c[2])) });
+        self.background_brush = brush;
 
-        unsafe {
-
-        let handler = bind_raw_event_handler_inner(&self.handle, 0, move |hwnd, msg, w, l| {
+        let handler = bind_raw_event_handler_inner(&self.handle, 0, move |hwnd, msg, w, l| unsafe {
             match msg {
-                WM_NCCALCSIZE  => {
-                    if w == 0 { return None }
+                WM_NCCALCSIZE => {
+                    let result = def_subclass_proc(hwnd, msg, w, l);
 
-                    // Calculate client area height needed for a font
-                    let font_handle = wh::get_window_font(hwnd);
-                    let mut r: RECT = mem::zeroed();
-                    let dc = GetDC(hwnd);
-                    
-                    let old = SelectObject(dc, font_handle as HGDIOBJ);
-                    let calc: [u16;2] = [75, 121];
-                    DrawTextW(dc, calc.as_ptr(), 2, &mut r, DT_CALCRECT | DT_LEFT);
+                    // The first member of NCCALCSIZE_PARAMS is the same rectangle
+                    let client = &mut *(l as *mut RECT);
+                    let margin = (client.bottom - client.top - text_height(hwnd)) / 2 - padding(hwnd);
+                    if margin > 0 {
+                        client.top += margin;
+                        client.bottom -= margin;
+                    }
 
-                    let client_height = r.bottom;
-
-                    SelectObject(dc, old);
+                    Some(result)
+                },
+                WM_NCHITTEST => {
+                    // The margins can be clicked like the rest of the control
+                    match def_subclass_proc(hwnd, msg, w, l) {
+                        HTNOWHERE | HTBORDER => Some(HTCLIENT),
+                        result => Some(result)
+                    }
+                },
+                WM_NCPAINT => {
+                    let result = def_subclass_proc(hwnd, msg, w, l);
+                    let dc = GetWindowDC(hwnd);
+                    paint_margins(hwnd, dc, brush);
                     ReleaseDC(hwnd, dc);
-
-                    // Calculate NC area to center text.
-                    let mut client: RECT = mem::zeroed();
-                    let mut window: RECT = mem::zeroed();
-                    GetClientRect(hwnd, &mut client);
-                    GetWindowRect(hwnd, &mut window);
-
-                    let window_height = window.bottom - window.top;
-                    let center = ((window_height - client_height) / 2) - 4;
-                    
-                    // Save the info
-                    let info_ptr: *mut NCCALCSIZE_PARAMS = l as *mut NCCALCSIZE_PARAMS;
-                    let info = &mut *info_ptr;
-
-                    info.rgrc[0].top += center;
-                    info.rgrc[0].bottom -= center;
+                    Some(result)
                 },
-                WM_NCPAINT  => {
-                    let mut window: RECT = mem::zeroed();
-                    let mut client: RECT = mem::zeroed();
-                    GetWindowRect(hwnd, &mut window);
-                    GetClientRect(hwnd, &mut client);
-
-                    let mut pt1 = POINT {x: window.left, y: window.top};
-                    ScreenToClient(hwnd, &mut pt1);
-
-                    let mut pt2 = POINT {x: window.right, y: window.bottom};
-                    ScreenToClient(hwnd, &mut pt2);
-
-                    let top = RECT {
-                        left: 0,
-                        top: pt1.y,
-                        right: client.right,
-                        bottom: client.top
-                    };
-
-                    let bottom = RECT {
-                        left: 0,
-                        top: client.bottom,
-                        right: client.right,
-                        bottom: pt2.y
-                    };
-
+                WM_PAINT => {
+                    let result = def_subclass_proc(hwnd, msg, w, l);
                     let dc = GetDC(hwnd);
-                    FillRect(dc, &top, brush);
-                    FillRect(dc, &bottom, brush);
+                    erase_inner_lines(hwnd, dc, brush);
                     ReleaseDC(hwnd, dc);
+                    Some(result)
                 },
-                WM_SIZE => {
-                    SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 0, 0, SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_NOMOVE | SWP_FRAMECHANGED);
+                WM_PRINT => {
+                    let result = def_subclass_proc(hwnd, msg, w, l);
+                    if (l as UINT) & (PRF_NONCLIENT as UINT) != 0 {
+                        paint_margins(hwnd, w as HDC, brush);
+                    }
+                    Some(result)
                 },
-                _ => {}
+                WM_PRINTCLIENT => {
+                    let result = def_subclass_proc(hwnd, msg, w, l);
+                    erase_inner_lines(hwnd, w as HDC, brush);
+                    Some(result)
+                },
+                WM_SETFONT => {
+                    let result = def_subclass_proc(hwnd, msg, w, l);
+                    let flags = SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE | SWP_FRAMECHANGED;
+                    SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 0, 0, flags);
+                    Some(result)
+                },
+                WM_ENABLE | SET_READONLY => {
+                    // The color of the background is changed
+                    let result = def_subclass_proc(hwnd, msg, w, l);
+                    RedrawWindow(hwnd, ptr::null(), ptr::null_mut(), RDW_FRAME | RDW_INVALIDATE);
+                    Some(result)
+                },
+                _ => None
             }
-
-            None
         });
 
         *self.handler0.borrow_mut() = Some(handler.unwrap());
-
-        }
     }
 
+}
+
+/// Width of the flat border that the edit control draws in its client area. The control removes `WS_BORDER` from its
+/// style in this case. With an extended style like `WS_EX_CLIENTEDGE` the border is outside of the client area.
+unsafe fn flat_border(hwnd: HWND) -> i32 {
+    use winapi::um::winuser::{GetWindowLongW, GWL_STYLE, WS_BORDER};
+
+    if (GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_BORDER == 0 { 1 } else { 0 }
+}
+
+/// Space between the edge of the client area and the text. The edit control only leaves it if it fits on both sides.
+unsafe fn padding(hwnd: HWND) -> i32 {
+    flat_border(hwnd) + 1
+}
+
+unsafe fn text_height(hwnd: HWND) -> i32 {
+    use winapi::um::winuser::{GetDC, ReleaseDC};
+    use winapi::um::wingdi::{GetTextMetricsW, SelectObject, TEXTMETRICW};
+
+    let mut metrics: TEXTMETRICW = mem::zeroed();
+    let dc = GetDC(hwnd);
+    let old = SelectObject(dc, wh::get_window_font(hwnd) as _);
+    GetTextMetricsW(dc, &mut metrics);
+    SelectObject(dc, old);
+    ReleaseDC(hwnd, dc);
+
+    metrics.tmHeight
+}
+
+/// Return the client area relative to the window, and the height of the window
+unsafe fn client_area(hwnd: HWND) -> (RECT, i32) {
+    use winapi::um::winuser::{ClientToScreen, GetClientRect, GetWindowRect, OffsetRect};
+
+    let mut window: RECT = mem::zeroed();
+    let mut client: RECT = mem::zeroed();
+    let mut origin = POINT { x: 0, y: 0 };
+    GetWindowRect(hwnd, &mut window);
+    GetClientRect(hwnd, &mut client);
+    ClientToScreen(hwnd, &mut origin);
+    OffsetRect(&mut client, origin.x - window.left, origin.y - window.top);
+
+    (client, window.bottom - window.top)
+}
+
+/// The brush of the user, or the default one of the edit control
+unsafe fn background(hwnd: HWND, brush: Option<HBRUSH>) -> HBRUSH {
+    use winapi::um::winuser::{GetSysColorBrush, GetWindowLongW, IsWindowEnabled, COLOR_BTNFACE, COLOR_WINDOW, ES_READONLY, GWL_STYLE};
+
+    brush.unwrap_or_else(|| {
+        let readonly = (GetWindowLongW(hwnd, GWL_STYLE) as u32) & ES_READONLY != 0;
+        let gray = readonly || IsWindowEnabled(hwnd) == 0;
+        GetSysColorBrush(if gray { COLOR_BTNFACE } else { COLOR_WINDOW })
+    })
+}
+
+unsafe fn fill(dc: HDC, brush: HBRUSH, left: i32, top: i32, right: i32, bottom: i32) {
+    winapi::um::winuser::FillRect(dc, &RECT { left, top, right, bottom }, brush);
+}
+
+/// Paint the space above and below the client area, with the flat border. `dc` is the one of the whole window.
+unsafe fn paint_margins(hwnd: HWND, dc: HDC, brush: Option<HBRUSH>) {
+    use winapi::um::winuser::{GetSysColorBrush, COLOR_WINDOWFRAME};
+
+    let (client, height) = client_area(hwnd);
+    // The width of the borders that are outside of the client area, it is the same on all sides
+    let edge = client.left;
+    let (left, top, right, bottom) = (client.left, edge, client.right, height - edge);
+    if client.top <= top {
+        return;
+    }
+
+    let border = flat_border(hwnd);
+    if border > 0 {
+        let frame = GetSysColorBrush(COLOR_WINDOWFRAME);
+        fill(dc, frame, left, top, right, client.top);
+        fill(dc, frame, left, client.bottom, right, bottom);
+    }
+
+    let brush = background(hwnd, brush);
+    fill(dc, brush, left + border, top + border, right - border, client.top);
+    fill(dc, brush, left + border, client.bottom, right - border, bottom - border);
+}
+
+/// Erase the lines of the flat border that are not at the edges of the control. `dc` is the one of the client area.
+unsafe fn erase_inner_lines(hwnd: HWND, dc: HDC, brush: Option<HBRUSH>) {
+    let (client, _) = client_area(hwnd);
+    let border = flat_border(hwnd);
+    if border == 0 || client.top <= client.left {
+        return;
+    }
+
+    let (width, height) = (client.right - client.left, client.bottom - client.top);
+    let brush = background(hwnd, brush);
+    fill(dc, brush, border, 0, width - border, border);
+    fill(dc, brush, border, height - border, width - border, height);
 }
 
 impl Drop for TextInput {
